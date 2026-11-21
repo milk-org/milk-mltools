@@ -883,6 +883,25 @@ def test_sysid_ivdiff_multirate_skew_and_dm_kernel(tmp_path, milk_env):
     assert int(kv_bad["usable_ok"]) == 0, f"Expected usable_ok=0 health gate, got {kv_bad}"
     assert float(kv_bad["usable_med"]) < 0.05
 
+    # Verify mlt.apply2wfs1dm updates a 2D [NBmode, 1] aol2_mWFSfact stream even for >63-char paths
+    mw_out = Path(f"/tmp/mwfs2_{os.getpid()}.fits")
+    try:
+        chk_ok = run_milk(
+            f'@calc "@S:aol2_mWFSfact = zeros({dB + 8}, 1) + 1.0"; '
+            f'mlt.apply2wfs1dm "{odir_k}" 2 .psol_safety=1.0; '
+            f'iofits.saveFITS aol2_mWFSfact "!{mw_out}"',
+            milk_env,
+            check=True,
+        )
+        assert "aol2_mWFSfact updated" in chk_ok.stdout, chk_ok.stdout
+        mw2 = fits.getdata(mw_out).astype(np.float64).ravel()
+        assert mw2.shape[0] == dB + 8
+        assert abs(float(np.median(mw2[:dB] * g_true)) - 1.0) < 0.04, (
+            f"mw2*g_true={mw2[:dB] * g_true}"
+        )
+    finally:
+        mw_out.unlink(missing_ok=True)
+
     # Verify mlt.apply2wfs1dm blocks degraded directory (rc=2) unless .force=1
     chk_blk = run_milk(f'mlt.apply2wfs1dm "{odir_bad}" 2', milk_env, check=False)
     assert chk_blk.returncode == 2, f"Expected health gate rc=2, got {chk_blk.returncode}"

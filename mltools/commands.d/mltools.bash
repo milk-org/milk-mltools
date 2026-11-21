@@ -2234,7 +2234,8 @@ mlt.apply2wfs1dm() {
           'zpo_safety:float=0.95:safety multiplier on WFSzpogain (<1 prevents ZPO overshoot)' \
           'g_min:float=0.25:lower clamp on applied optical gain' \
           'g_max:float=1.50:upper clamp on applied optical gain' \
-          'force:int=0:apply even if usable_ok health gate is 0' -- "$@"
+          'force:int=0:apply even if usable_ok health gate is 0' \
+          'psol_safety:float=0.90:conservative multiplier on 1/g_opt written to mWFSfact' -- "$@"
 
     local __rep="${caldir}/sysid_summary.txt"
     local __mdb="${caldir}/mdb_diag.fits"
@@ -2266,28 +2267,51 @@ mlt.apply2wfs1dm() {
 
     local __mwfs="aol${loop_num}_mWFSfact"
     if @exists "s.${__mwfs}"; then
-        iofits.loadfits "${__mdb}" _mlt_gvec 2 >/dev/null || return 1
-        local __ng=0 __nm=0
-        @calc -v __ng,__nm "s._mlt_gvec.xsize; s.${__mwfs}.xsize"
+        local __mdb_lnk="/tmp/.mlt_mdb_${BASHPID:-$$}_${RANDOM}.fits"
+        ln -sfn "${__mdb}" "${__mdb_lnk}"
+        iofits.loadfits "${__mdb_lnk}" _mlt_gvec 2 >/dev/null || {
+            rm -f "${__mdb_lnk}"
+            return 1
+        }
+        rm -f "${__mdb_lnk}"
+        local __ng=0 __nm=0 __gnax=1 __mnax=1
+        @calc -v __ng,__nm,__gnax,__mnax \
+            "s._mlt_gvec.xsize; s.${__mwfs}.xsize; s._mlt_gvec.naxis; s.${__mwfs}.naxis"
         __ng=${__ng%.*}
         __nm=${__nm%.*}
+        __gnax=${__gnax%.*}
+        __mnax=${__mnax%.*}
         local __nfill=$(( __ng < __nm ? __ng : __nm ))
+        local __gsfx="" __msfx=""
+        (( __gnax >= 2 )) && __gsfx=", 0"
+        (( __mnax >= 2 )) && __msfx=", 0"
         @calc "
             _gm = clamp(f64(${__gmed}), f64(${g_min}), f64(${g_max}));
-            _inv_med = f32(1.0 / _gm);
+            _ps = clamp(f64(${psol_safety}), 0.50, 1.05);
+            _inv_med = f32(_ps / _gm);
             s.${__mwfs}[*] = _inv_med;
-            _gc = clamp(f64(_mlt_gvec[0:$(( __nfill - 1 )), 0]), f64(${g_min}), f64(${g_max}));
-            s.${__mwfs}[0:$(( __nfill - 1 ))] = f32(1.0 / _gc);
+            _lo = max(f64(${g_min}), 0.75 * _gm);
+            _hi = min(f64(${g_max}), 1.35 * _gm);
+            _gc = clamp(f64(_mlt_gvec[0:$(( __nfill - 1 ))${__gsfx}]), _lo, _hi);
+            s.${__mwfs}[0:$(( __nfill - 1 ))${__msfx}] = f32(_ps / _gc);
         " || { __mlt_rm_images _mlt_gvec; return 1; }
         if (( __nfill >= 4 )); then
-            # Guard TT modes (0..1) if raw estimate fell outside plausible bounds
+            # Guard TT modes (0..1) if raw estimate fell outside plausible bounds around median
             @calc "
-                _g0 = f64(_mlt_gvec[0, 0]);
-                _g1 = f64(_mlt_gvec[1, 0]);
+                _g0 = f64(_mlt_gvec[0${__gsfx}]);
+                _g1 = f64(_mlt_gvec[1${__gsfx}]);
                 _gm = clamp(f64(${__gmed}), f64(${g_min}), f64(${g_max}));
-                s.${__mwfs}[0] = f32(1.0 / ((_g0 >= f64(${g_min}) && _g0 <= f64(${g_max})) ? _g0 : _gm));
-                s.${__mwfs}[1] = f32(1.0 / ((_g1 >= f64(${g_min}) && _g1 <= f64(${g_max})) ? _g1 : _gm));
+                _ps = clamp(f64(${psol_safety}), 0.50, 1.05);
+                _tlo = max(f64(${g_min}), 0.80 * _gm);
+                _thi = min(f64(${g_max}), 1.30 * _gm);
+                s.${__mwfs}[0${__msfx}] = f32(_ps / ((_g0 >= _tlo && _g0 <= _thi) ? _g0 : _gm));
+                s.${__mwfs}[1${__msfx}] = f32(_ps / ((_g1 >= _tlo && _g1 <= _thi) ? _g1 : _gm));
             " >/dev/null 2>&1 || true
+        fi
+        # Reset scalar comp.WFSfact to 1.0 so testOL's scalar gain does not double-multiply mWFSfact
+        local __mfilt="mfilt-${loop_num}"
+        if [[ -f "${MILK_SHM_DIR:-/milk/shm}/${__mfilt}.fps.shm" ]]; then
+            milk-fps-set -q "${__mfilt}.comp.WFSfact=1.0" >/dev/null 2>&1 || true
         fi
         __mlt_rm_images _mlt_gvec
     fi
