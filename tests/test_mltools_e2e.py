@@ -886,3 +886,92 @@ def test_sysid_ivdiff_multirate_skew_and_dm_kernel(tmp_path, milk_env):
     # Verify mlt.apply2wfs1dm blocks degraded directory (rc=2) unless .force=1
     chk_blk = run_milk(f'mlt.apply2wfs1dm "{odir_bad}" 2', milk_env, check=False)
     assert chk_blk.returncode == 2, f"Expected health gate rc=2, got {chk_blk.returncode}"
+
+
+def test_mlt_windlayers_synthetic_two_layer(milk_env, tmp_path):
+    """Verify promoted milk-fpsexec-mlt-windlayers recovers 2 synthetic layers (vx, vy, z)."""
+    rng = np.random.default_rng(17)
+    nfr, nf, n = 2000, 256, 32
+    dxf = 0.0625  # 256 px * 0.0625 = 16 m periodic screen; 4x bin -> 0.25 m WFS pixel
+    frate = 200.0
+    za, zb = 8000.0, 15000.0
+    # Fine-pixel shifts per frame -> v = shift * dxf * frate [m/s]
+    # A: (+1.5 -> +2 px -> +25.0? Use shift=1 -> 12.5 m/s, B: (-1, +1) -> (-12.5, +12.5) m/s)
+    sfx, sfy = 1, 0   # (12.5, 0.0) m/s
+    tfx, tfy = -1, 1  # (-12.5, 12.5) m/s
+    vax, vay = sfx * dxf * frate, sfy * dxf * frate
+    vbx, vby = tfx * dxf * frate, tfy * dxf * frate
+
+    k1 = np.fft.fftfreq(nf) * nf
+    kx, ky = np.meshgrid(k1, k1)
+    flt = np.exp(-(kx**2 + ky**2) / (2.0 * 14.0**2))
+
+    def _screen():
+        s = np.fft.ifft2(np.fft.fft2(rng.normal(size=(nf, nf))) * flt).real
+        return s * (1e-7 / np.std(s))
+
+    sa, sb = _screen(), _screen()
+    d2 = dxf * dxf
+    la = (
+        np.roll(sa, 1, axis=1)
+        + np.roll(sa, -1, axis=1)
+        + np.roll(sa, 1, axis=0)
+        + np.roll(sa, -1, axis=0)
+        - 4.0 * sa
+    ) / d2
+    lb = (
+        np.roll(sb, 1, axis=1)
+        + np.roll(sb, -1, axis=1)
+        + np.roll(sb, 1, axis=0)
+        + np.roll(sb, -1, axis=0)
+        - 4.0 * sb
+    ) / d2
+
+    yy, xx = np.mgrid[0:n, 0:n]
+    rr = np.hypot(xx - (n / 2.0 - 0.5), yy - (n / 2.0 - 0.5))
+    pup = ((rr <= 15.0) & (rr >= 4.5)).astype(np.float64)
+
+    icube = np.empty((nfr, n, n), dtype=np.float32)
+    pcube = np.empty((nfr, 2 * n, 2 * n), dtype=np.float32)
+    for k in range(nfr):
+        ra = np.roll(np.roll(sa, sfx * k, axis=1), sfy * k, axis=0)[:128, :128]
+        rb = np.roll(np.roll(sb, tfx * k, axis=1), tfy * k, axis=0)[:128, :128]
+        qa = np.roll(np.roll(la, sfx * k, axis=1), sfy * k, axis=0)[:128, :128]
+        qb = np.roll(np.roll(lb, tfx * k, axis=1), tfy * k, axis=0)[:128, :128]
+        qa_b = qa.reshape(n, 4, n, 4).mean(axis=(1, 3))
+        qb_b = qb.reshape(n, 4, n, 4).mean(axis=(1, 3))
+        icube[k] = (pup * (1.0 - za * qa_b - zb * qb_b)).astype(np.float32)
+        opd_b = (ra + rb).reshape(2 * n, 2, 2 * n, 2).mean(axis=(1, 3))
+        pcube[k] = (opd_b * 1e6).astype(np.float32)
+
+    fits.writeto(tmp_path / "wl_i.fits", icube, overwrite=True)
+    fits.writeto(tmp_path / "wl_p.fits", pcube, overwrite=True)
+
+    proc_dir = tmp_path / "proc"
+    proc_dir.mkdir(exist_ok=True)
+    env = milk_env | {"MILK_PROC_DIR": str(proc_dir)}
+    script = f"""
+set -euo pipefail
+cd "{tmp_path}"
+milk-FITS2shm --no-procinfo -n ldi exec wl_i.fits @S:wlt_i >/dev/null
+milk-FITS2shm --no-procinfo -n ldp exec wl_p.fits @S:wlt_p >/dev/null
+milk-fpsexec-mlt-windlayers --no-procinfo -n wlt exec \\
+    .wfs=wlt_i .pha=wlt_p .outname=wlt .wfsmode=1 \\
+    .frate={frate} .diam=7.5 .diampix=30 .phaunit=1e-6 .phasign=1 .vmax=30 >/dev/null
+milk-fpsexec-iofits-saveFITS --no-procinfo -n svl exec wlt_layers "!wl_layers.fits" >/dev/null
+"""
+    res = subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=120
+    )
+    assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
+    tbl = fits.getdata(tmp_path / "wl_layers.fits").astype(np.float64)
+    assert tbl.shape[1] == 16
+    valid = tbl[tbl[:, 15] >= 0.5]
+    assert len(valid) >= 2, f"Expected >=2 valid layers, got:\n{tbl}"
+
+    for (vx_t, vy_t), z_t in (((vax, vay), za), ((vbx, vby), zb)):
+        ok = any(
+            np.hypot(r[0] - vx_t, r[1] - vy_t) < 0.5 and abs(r[10] / z_t - 1.0) < 0.10
+            for r in valid
+        )
+        assert ok, f"Missing layer ({vx_t},{vy_t}) @ {z_t} m in:\n{valid[:, [0, 1, 8, 10, 15]]}"

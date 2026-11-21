@@ -24,6 +24,7 @@ Built in three thin layers that maximize reuse of existing `milk` infrastructure
 | C FPS | `mlt.aoopt` | Closed-loop AO modal Welch PSDs, empirical ETFs, PyWFS optical gains, and stability-constrained optimal modal gains |
 | C FPS | `mlt.psfrecon` | Polychromatic AO PSF reconstruction (`hybrid`, `short_exp`, `otf`) from modal telemetry, DM modes, optical gains, and Kolmogorov fitting halos |
 | C FPS | `mlt.sysid` | Joint 2-WFS + 1-DM system ID (`B = Mab A + Mdb D + b0` & virtual upstream `A = Mba B - Mda_virt D + a0`) via exposure-aligned Differenced Lagged-A 2SLS (`ivdiff`, Stage-2 `H_eff` kernel, block bootstrap, level-IV `Mda_virt`) or legacy AR($p$) whitening (`whiten`) |
+| C FPS | `mlt.windlayers` | Live & cube frozen-flow turbulence wind-layer profiler (`vx`, `vy`, `z`, `frac_k`) from PyWFS intensity + curvature with coherent `T_I`, auto-Strehl `corefrac`, and Fresnel/Rytov refinement |
 | `@calc` C op | `mlt_xcov` | Normalized subspace or raw cross-covariance across `[-maxlag, +maxlag]` |
 | `@calc` C op | `mlt_arwhiten` | Fit pooled causal AR($p$) Levinson-Durbin filter on `X` and whiten both `X` and `Y` identically |
 | `@calc` C op | `mlt_arfilt1` | Single-input causal AR($p$) whitening filter |

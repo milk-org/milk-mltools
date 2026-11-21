@@ -28,6 +28,7 @@ static const MILK_RUNNABLE *const runnables[] = {
     &runnable_mlt_aoopt,
     &runnable_mlt_psfrecon,
     &runnable_mlt_sysid,
+    &runnable_mlt_windlayers,
 };
 
 MILK_MODULE_RUNNABLES(milkmltools, NULL, runnables);

@@ -20,5 +20,6 @@ extern const MILK_RUNNABLE runnable_mlt_tlmsave;
 extern const MILK_RUNNABLE runnable_mlt_aoopt;
 extern const MILK_RUNNABLE runnable_mlt_psfrecon;
 extern const MILK_RUNNABLE runnable_mlt_sysid;
+extern const MILK_RUNNABLE runnable_mlt_windlayers;
 
 #endif /* MILK_MLTOOLS_H */
