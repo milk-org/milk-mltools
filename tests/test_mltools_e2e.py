@@ -700,6 +700,7 @@ def test_sysid_and_calib2wfs1dm_closed_loop_recovery(tmp_path, milk_env):
             "4",
             "0.01",
             "0.70",
+            ".method=whiten",
         ],
         env=milk_env,
         capture_output=True,
@@ -729,3 +730,159 @@ def test_sysid_and_calib2wfs1dm_closed_loop_recovery(tmp_path, milk_env):
     assert err_mab < 0.05, f"Mab relative error too large: {err_mab:.4f}"
     assert err_b0 < 0.15, f"b0 relative error too large: {err_b0:.4f}"
     assert err_cross < 0.12, f"Algebraic cross-check Mab*Mda_virt vs Mdb failed: {err_cross:.4f}"
+
+
+def test_sysid_ivdiff_multirate_skew_and_dm_kernel(tmp_path, milk_env):
+    """Verify default ivdiff 2SLS on aligned/250us-skewed multi-rate streams, H_mimo & gate."""
+    rng = np.random.default_rng(2026)
+    fs_b = 2000.0
+    per_b = 1.0 / fs_b
+    per_a = 2.0 * per_b
+    n_b = 10000
+    dA, dB = 18, 12
+
+    # True 12-mode optical gain profile & Stage-1->Stage-2 projection (full column rank)
+    g_true = np.linspace(0.86, 0.64, dB)
+    Q, _ = np.linalg.qr(rng.normal(size=(dA, dB)))
+    M_geom = Q  # (dA, dB), so A = phi_in = M_geom @ phi_2 + orth + WFS_A noise
+    # Underdamped multi-tap 3D MIMO DM2 impulse kernel (6 taps, ringing + 15% cross-talk)
+    L_k = 6
+    H_mimo = np.zeros((L_k, dB, dB), dtype=np.float64)
+    # Causal: H[0]=0, H[1]=0, H[2]=0.75, H[3]=0.55, H[4]=-0.40, H[5]=0.10 (sum=1.0)
+    diag_taps = np.array([0.0, 0.0, 0.75, 0.55, -0.40, 0.10])
+    for l in range(L_k):
+        H_mimo[l] = np.diag(np.full(dB, diag_taps[l]))
+    for m in range(dB - 1):
+        H_mimo[2, m, m + 1] += 0.16
+        H_mimo[3, m, m + 1] -= 0.16
+        H_mimo[2, m + 1, m] += 0.12
+        H_mimo[3, m + 1, m] -= 0.12
+
+    # Simulate 2-stage loop at 2 kHz fine rate (Stage-1 closes at 1 kHz with WFS-A noise!)
+    phi_atm = np.zeros((n_b, dA), dtype=np.float64)
+    for t in range(1, n_b):
+        phi_atm[t] = 0.985 * phi_atm[t - 1] + rng.normal(0.0, 0.10, size=dA)
+
+    dm1 = np.zeros((n_b, dA), dtype=np.float64)
+    A_fine = np.zeros((n_b, dA), dtype=np.float64)
+    A_meas_all = np.zeros((n_b // 2, dA), dtype=np.float64)
+    B_arr = np.zeros((n_b, dB), dtype=np.float64)
+    D_arr = np.zeros((n_b, dB), dtype=np.float64)
+    dm1_cmd = np.zeros(dA, dtype=np.float64)
+    for t in range(L_k, n_b):
+        # Stage-1 updates every 2 B-frames (1 kHz) with WFS-A noise fed onto DM1
+        dm1[t] = dm1_cmd
+        post_dm1 = phi_atm[t] + dm1[t]
+        A_fine[t] = post_dm1
+        if (t % 2) == 1:
+            a_meas = 0.5 * (A_fine[t - 1] + A_fine[t]) + rng.normal(0.0, 0.09, size=dA)
+            A_meas_all[t // 2] = a_meas
+            dm1_cmd = 0.98 * dm1_cmd - 0.35 * a_meas
+        # Stage-2 sees M_geom^T @ post_dm1 + g_true * (H_mimo * D)[t]
+        d_eff = np.zeros(dB, dtype=np.float64)
+        for l in range(1, L_k):
+            d_eff += H_mimo[l] @ D_arr[t - l]
+        B_arr[t] = g_true * (post_dm1 @ M_geom + d_eff) + rng.normal(0.0, 0.015, size=dB)
+        D_arr[t] = 0.98 * D_arr[t - 1] - 0.35 * B_arr[t]
+
+    # Drop warmup (first 200 B-frames = 100 A-frames)
+    sl_b = slice(200, n_b)
+    B_sci = B_arr[sl_b]
+    D_sci = D_arr[sl_b]
+    A_sci = A_meas_all[100 : n_b // 2]
+    n_a = len(A_sci)
+
+    t_b = (np.arange(len(B_sci), dtype=np.float64) + 1.0) * per_b
+    t_d = t_b + 0.00005  # DM written right after B
+    # Deliberately test +0.10 ms Stage-1 lead (would trigger the old searchsorted-1 bug!)
+    t_a = (np.arange(n_a, dtype=np.float64) + 1.0) * per_a - 0.00010
+
+    sdir = tmp_path / "iv_tlm"
+    write_synthetic_cube(sdir, "wfsA", A_sci[:, None, :].astype(np.float32), t_a, 1000.0)
+    write_synthetic_cube(sdir, "wfsB", B_sci[:, None, :].astype(np.float32), t_b, 2000.0)
+    write_synthetic_cube(sdir, "dmD", D_sci[:, None, :].astype(np.float32), t_d, 2000.0)
+
+    kpath = tmp_path / "H_mimo.fits"
+    fits.writeto(kpath, H_mimo.astype(np.float32), overwrite=True)
+
+    wrapper = MILK_INSTALLDIR / "bin" / "milk-mlt-calib2wfs1dm"
+    odir_k = tmp_path / "iv_out_kern"
+    res = subprocess.run(
+        [
+            str(wrapper),
+            str(sdir),
+            str(odir_k),
+            "wfsA",
+            "wfsB",
+            "dmD",
+            str(dA),
+            str(dB),
+            str(dB),
+            f".dm_kernel={kpath}",
+            f".per_a_s={per_a}",
+            f".per_b_s={per_b}",
+            ".n_boot=100",
+        ],
+        env=milk_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
+    kv = parse_kv(odir_k / "sysid_summary.txt")
+    assert kv["method"] == "ivdiff"
+    assert int(kv["used_dm_kernel"]) == 1
+    assert int(kv["b_per_win"]) == 2 and int(kv["a_cut"]) == 0 and int(kv["lag0_used"]) == 2
+    assert int(kv["usable_ok"]) == 1 and float(kv["usable_med"]) > 0.15
+
+    g_est = fits.getdata(odir_k / "mdb_diag.fits").astype(np.float64).ravel()
+    og_se = fits.getdata(odir_k / "og_se.fits").astype(np.float64).ravel()
+    mda_virt = fits.getdata(odir_k / "Mda_virt.fits").astype(np.float64)
+    rel_bias = abs(float(np.median(g_est / g_true - 1.0)))
+    rel_mad = float(np.median(np.abs(g_est / g_true - 1.0)))
+    assert rel_bias < 0.025, f"H_mimo ivdiff median bias too large: {rel_bias:.4f}"
+    assert rel_mad < 0.04, f"H_mimo ivdiff per-mode MAD too large: {rel_mad:.4f}"
+    assert float(np.median(og_se)) > 0.002 and float(np.median(og_se)) < 0.08
+    # Verify multivariate level-IV Mda_virt aligns accurately with true M_geom
+    cos_v = [
+        float(np.dot(mda_virt[:, j], M_geom[:, j]) / (np.linalg.norm(mda_virt[:, j]) + 1e-12))
+        for j in range(dB)
+    ]
+    assert float(np.median(cos_v)) > 0.95, f"Low Mda_virt geometry cosine: {cos_v}"
+
+    # Verify low-usable health gate (< 5%) trips when DM2 is driven by uncorrelated white noise
+    D_noise = rng.normal(0.0, 2.0, size=D_sci.shape)
+    sdir_bad = tmp_path / "iv_tlm_bad"
+    write_synthetic_cube(sdir_bad, "wfsA", A_sci[:, None, :].astype(np.float32), t_a, 1000.0)
+    write_synthetic_cube(sdir_bad, "wfsB", B_sci[:, None, :].astype(np.float32), t_b, 2000.0)
+    write_synthetic_cube(sdir_bad, "dmD", D_noise[:, None, :].astype(np.float32), t_d, 2000.0)
+    odir_bad = tmp_path / "iv_out_bad"
+    res_bad = subprocess.run(
+        [
+            str(wrapper),
+            str(sdir_bad),
+            str(odir_bad),
+            "wfsA",
+            "wfsB",
+            "dmD",
+            str(dA),
+            str(dB),
+            str(dB),
+            ".lag_db_fr=2.0",
+            f".per_a_s={per_a}",
+            f".per_b_s={per_b}",
+            ".n_boot=20",
+        ],
+        env=milk_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert res_bad.returncode == 0, res_bad.stderr
+    kv_bad = parse_kv(odir_bad / "sysid_summary.txt")
+    assert int(kv_bad["usable_ok"]) == 0, f"Expected usable_ok=0 health gate, got {kv_bad}"
+    assert float(kv_bad["usable_med"]) < 0.05
+
+    # Verify mlt.apply2wfs1dm blocks degraded directory (rc=2) unless .force=1
+    chk_blk = run_milk(f'mlt.apply2wfs1dm "{odir_bad}" 2', milk_env, check=False)
+    assert chk_blk.returncode == 2, f"Expected health gate rc=2, got {chk_blk.returncode}"

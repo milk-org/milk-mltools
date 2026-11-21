@@ -23,7 +23,7 @@ Built in three thin layers that maximize reuse of existing `milk` infrastructure
 | C FPS | `mlt.tlmsave` | Write 2D `(P, N)` or 3D `(nx, ny, N)` image + `<in>_t` timing as `.fits` + 7-col `.txt` pair |
 | C FPS | `mlt.aoopt` | Closed-loop AO modal Welch PSDs, empirical ETFs, PyWFS optical gains, and stability-constrained optimal modal gains |
 | C FPS | `mlt.psfrecon` | Polychromatic AO PSF reconstruction (`hybrid`, `short_exp`, `otf`) from modal telemetry, DM modes, optical gains, and Kolmogorov fitting halos |
-| C FPS | `mlt.sysid` | Joint 2-WFS + 1-DM linear system ID (`B = Mab A + Mdb D + b0` & virtual upstream `A = Mba B - Mda_virt D + a0`) via shared AR($p$) whitening & CV |
+| C FPS | `mlt.sysid` | Joint 2-WFS + 1-DM system ID (`B = Mab A + Mdb D + b0` & virtual upstream `A = Mba B - Mda_virt D + a0`) via exposure-aligned Differenced Lagged-A 2SLS (`ivdiff`, Stage-2 `H_eff` kernel, block bootstrap, level-IV `Mda_virt`) or legacy AR($p$) whitening (`whiten`) |
 | `@calc` C op | `mlt_xcov` | Normalized subspace or raw cross-covariance across `[-maxlag, +maxlag]` |
 | `@calc` C op | `mlt_arwhiten` | Fit pooled causal AR($p$) Levinson-Durbin filter on `X` and whiten both `X` and `Y` identically |
 | `@calc` C op | `mlt_arfilt1` | Single-input causal AR($p$) whitening filter |
@@ -39,7 +39,8 @@ Built in three thin layers that maximize reuse of existing `milk` infrastructure
 | Bash (`mlt.*`) | `mlt.psd` | Welch one-sided PSD and optional two-stream magnitude-squared coherence + cross-phase |
 | Bash (`mlt.*`) / OS CLI (`milk-mlt-*`) | `mlt.aoloop` / `milk-mlt-aoopt` | Path-safe closed-loop modal PSD, optical gain, and optimal gain solver |
 | Bash (`mlt.*`) / OS CLI (`milk-mlt-*`) | `mlt.psfr` / `milk-mlt-psfrecon` | Path-safe polychromatic PSF reconstruction and Strehl/profile benchmark |
-| Bash (`mlt.*`) / OS CLI (`milk-mlt-*`) | `mlt.calib2wfs1dm` / `milk-mlt-calib2wfs1dm` | 3-stream multi-rate sync (`window` + `expint`), causal plant lag scan, and `mlt.sysid` (`Mab`, `Mdb`, `Mba`, `Mda_virt`) |
+| Bash (`mlt.*`) / OS CLI (`milk-mlt-*`) | `mlt.calib2wfs1dm` / `milk-mlt-calib2wfs1dm` | Exposure-aligned Differenced Lagged-A 2SLS (`ivdiff`, default `NA=160`, Stage-2 `H_eff` kernel, block bootstrap, `usable_ok` gate) & legacy `whiten` 2-WFS/1-DM calibration (`Mab`, `Mdb`, `Mba`, `Mda_virt`) |
+| Bash (`mlt.*`) | `mlt.apply2wfs1dm` | Health-gated live Stage-2 application of `calib_2wfs1dm` outputs (`aolN_mWFSfact` & `acquWFS-N.WFSzpogain`) |
 | Bash (`mlt.*`) / OS CLI (`milk-mlt-*`) | `mlt.aotlm` / `milk-mlt-aotlm` | End-to-end telemetry health, dual-stage AO optimization, PSFR, and optional 2-WFS/1-DM calibration (`TELEMETRY_REPORT.md`) |
 
 ## Quickstart

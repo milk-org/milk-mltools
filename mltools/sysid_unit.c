@@ -27,6 +27,7 @@
 #include "milk_blas_lapacke.h"
 #include "milk_runnable.h"
 #include "ao_math.h"
+#include "sysid_iv.h"
 #include "tlm_fileset.h"
 
 #define SYSID_MAX_AR_ORDER 64
@@ -34,6 +35,12 @@
 static char    p_a[FUNCTION_PARAMETER_STRMAXLEN]          = "";
 static char    p_b[FUNCTION_PARAMETER_STRMAXLEN]          = "";
 static char    p_d[FUNCTION_PARAMETER_STRMAXLEN]          = "";
+static char    p_a_t[FUNCTION_PARAMETER_STRMAXLEN]        = "";
+static char    p_b_t[FUNCTION_PARAMETER_STRMAXLEN]        = "";
+static char    p_d_t[FUNCTION_PARAMETER_STRMAXLEN]        = "";
+static char    p_method[FUNCTION_PARAMETER_STRMAXLEN]     = "ivdiff";
+static char    p_dm_kernel[FUNCTION_PARAMETER_STRMAXLEN]  = "";
+static char    p_clock_mode[FUNCTION_PARAMETER_STRMAXLEN] = "auto";
 static char    p_outdir[FUNCTION_PARAMETER_STRMAXLEN]     = ".";
 static char    p_outreport[FUNCTION_PARAMETER_STRMAXLEN]  = "";
 static char    p_selfrm_cal[FUNCTION_PARAMETER_STRMAXLEN] = "";
@@ -53,6 +60,21 @@ static double  p_lag_db_ms                                = 0.0;
 static double  p_lag_ab_fr                                = 0.0;
 static double  p_lag_db_fr                                = 0.0;
 static double  p_fs_hz                                    = 1000.0;
+static double  p_per_a_s                                  = 0.0;
+static double  p_per_b_s                                  = 0.0;
+static double  p_b_offset_us                              = 0.0;
+static int64_t p_n_b                                      = 0;
+static int64_t p_anchor                                   = -1;
+static int64_t p_interp_order                             = 0;
+static double  p_dm_lag_fr                                = -1.0;
+static int64_t p_lag0                                     = 0;
+static int64_t p_nlag                                     = 8;
+static double  p_iv_ridge_a                               = 0.01;
+static double  p_g_start                                  = 0.0;
+static int64_t p_n_boot                                   = 200;
+static double  p_boot_block_ms                            = 100.0;
+static int64_t p_boot_seed                                = 42;
+static double  p_usable_thr                               = 0.05;
 
 static int64_t o_nframes       = 0;
 static int64_t o_n_train       = 0;
@@ -65,6 +87,7 @@ static double  o_reg_d_opt     = 0.0;
 static double  o_eta_d_raw     = 0.0;
 static double  o_eta_d_white   = 0.0;
 static double  o_mdb_diag_raw  = 0.0;
+static double  o_mdb_diag_w    = 0.0;
 static double  o_mdb_diag_med  = 0.0;
 static double  o_mdb_diag_iqr  = 0.0;
 static double  o_mdb_offdiag   = 0.0;
@@ -76,18 +99,68 @@ static double  o_cross_rel_err = 0.0;
 static double  o_selfrm_og_med = 0.0;
 static double  o_selfrm_err    = 0.0;
 static double  o_b0_rms        = 0.0;
+static double  o_usable_med    = 0.0;
+static int64_t o_usable_ok     = 1;
+static double  o_og_se_med     = 0.0;
+static double  o_mdb_med_se    = 0.0;
+static double  o_lat_dm_eff    = 0.0;
+static int64_t o_a_cut         = 0;
+static int64_t o_b_per_win     = 0;
+static int64_t o_lag0_used     = 0;
 
 #define FPS_PARAMS_SYSID(X)                                                                      \
     X(".a", p_a, FPTYPE_STRING, 1, FPFLAG_DEFAULT_INPUT,                                         \
-      "Aligned upstream WFS A matrix (dA, N) image/FITS")                                        \
+      "Upstream WFS A matrix (dA, N) image/FITS (aligned or raw with .a_t)")                     \
     X(".b", p_b, FPTYPE_STRING, 1, FPFLAG_DEFAULT_INPUT,                                         \
-      "Aligned downstream WFS B matrix (dB, N) image/FITS")                                      \
+      "Downstream WFS B matrix (dB, N) image/FITS (aligned or raw with .b_t)")                   \
     X(".d", p_d, FPTYPE_STRING, 1, FPFLAG_DEFAULT_INPUT,                                         \
-      "Aligned inter-stage DM D matrix (dD, N) image/FITS")                                      \
+      "Inter-stage DM D matrix (dD, N) image/FITS (aligned or raw with .d_t)")                   \
     X(".outdir", p_outdir, FPTYPE_DIRNAME, 1, FPFLAG_DEFAULT_INPUT,                              \
       "Output directory for Mab, Mdb, Mda_virt, & diagnostics")                                  \
     X(".outreport", p_outreport, FPTYPE_FILENAME, 0, FPFLAG_DEFAULT_INPUT,                       \
       "Optional key=value summary report")                                                       \
+    X(".method", p_method, FPTYPE_STRING_NOT_STREAM, 0, FPFLAG_DEFAULT_INPUT,                    \
+      "Estimator method: ivdiff (Differenced Lagged-A 2SLS) or whiten (AR(p))")                  \
+    X(".a_t", p_a_t, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                                     \
+      "Optional WFS A timing image (<A>_t) or .txt for exposure alignment")                      \
+    X(".b_t", p_b_t, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                                     \
+      "Optional WFS B timing image (<B>_t) or .txt for exposure alignment")                      \
+    X(".d_t", p_d_t, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                                     \
+      "Optional DM D timing image (<D>_t) or .txt for exposure alignment")                       \
+    X(".dm_kernel", p_dm_kernel, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                         \
+      "Optional Stage-2 DM impulse kernel (H_mimo.fits or H_diag.fits)")                         \
+    X(".dm_lag_fr", &p_dm_lag_fr, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                       \
+      "Acting DM2 latency [WFS B frames] (<0 = auto 2-lag IV)")                                  \
+    X(".per_a_s", &p_per_a_s, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                           \
+      "Physical WFS A exposure period [s] (0 = auto)")                                           \
+    X(".per_b_s", &p_per_b_s, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                           \
+      "Physical WFS B exposure period [s] (0 = auto)")                                           \
+    X(".b_offset_us", &p_b_offset_us, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                   \
+      "Configured WFS B clock offset relative to WFS A [us]")                                    \
+    X(".clock_mode", p_clock_mode, FPTYPE_STRING_NOT_STREAM, 0, FPFLAG_DEFAULT_INPUT,            \
+      "Exposure clock mode: auto|counter|hw")                                                    \
+    X(".n_b", &p_n_b, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT,                                     \
+      "Override WFS B frames per aligned window (0 = auto)")                                     \
+    X(".anchor", &p_anchor, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT,                               \
+      "Override first WFS B frame index (-1 = auto)")                                            \
+    X(".interp_order", &p_interp_order, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT,                   \
+      "WFS A overlap model inside cut frames: 0=const, 1=linear")                                \
+    X(".lag0", &p_lag0, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT,                                   \
+      "First IV instrument lag in windows (0 = auto: 2 uncut / 3 cut)")                          \
+    X(".nlag", &p_nlag, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT,                                   \
+      "Number of IV instrument lags (default 8)")                                                \
+    X(".iv_ridge_a", &p_iv_ridge_a, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                     \
+      "Relative diagonal ridge on A'A for psi = A Mab0 (default 0.01)")                          \
+    X(".g_start", &p_g_start, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                           \
+      "Optional scalar starting gain (<=0 = auto from W(z) diagonal)")                           \
+    X(".n_boot", &p_n_boot, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT,                               \
+      "Circular moving-block bootstrap replicates (0 = off)")                                    \
+    X(".boot_block_ms", &p_boot_block_ms, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,               \
+      "Block-bootstrap window duration [ms] (default 100)")                                      \
+    X(".boot_seed", &p_boot_seed, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT,                         \
+      "Deterministic RNG seed for block bootstrap")                                              \
+    X(".usable_thr", &p_usable_thr, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                     \
+      "Minimum median usable_frac health gate (default 0.05)")                                   \
     X(".selfrm_cal", p_selfrm_cal, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                       \
       "Optional calibration selfRM cube [M,M,Z] for optical-gain check")                         \
     X(".selfrm_sky", p_selfrm_sky, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                       \
@@ -137,9 +210,9 @@ static double  o_b0_rms        = 0.0;
     X(".mdb_diag_raw", &o_mdb_diag_raw, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                \
       "Unwhitened median diag(Mdb)")                                                             \
     X(".mdb_diag_med", &o_mdb_diag_med, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                \
-      "Whitened median diag(Mdb)")                                                               \
+      "Primary estimator median diag(Mdb)")                                                      \
     X(".mdb_diag_iqr", &o_mdb_diag_iqr, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                \
-      "Whitened IQR of diag(Mdb)")                                                               \
+      "Primary estimator IQR of diag(Mdb)")                                                      \
     X(".mdb_offdiag", &o_mdb_offdiag, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                  \
       "Off-diagonal RMS of Mdb")                                                                 \
     X(".r2_b_w_med", &o_r2_b_w_med, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                    \
@@ -157,7 +230,23 @@ static double  o_b0_rms        = 0.0;
     X(".selfrm_err", &o_selfrm_err, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                    \
       "Relative |mdb_diag_med - selfrm_og_med| / selfrm_og_med")                                 \
     X(".b0_rms", &o_b0_rms, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                            \
-      "RMS of static differential NCPA offset b0")
+      "RMS of static differential NCPA offset b0")                                               \
+    X(".usable_med", &o_usable_med, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                    \
+      "Median usable fraction of differenced DM2 motion (ivdiff)")                               \
+    X(".usable_ok", &o_usable_ok, FPTYPE_INT64, 0, FPFLAG_DEFAULT_OUTPUT,                        \
+      "1 if usable_med >= usable_thr, 0 if instruments too weak")                                \
+    X(".og_se_med", &o_og_se_med, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                      \
+      "Median per-mode 1-sigma block-bootstrap error bar")                                       \
+    X(".mdb_med_se", &o_mdb_med_se, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                    \
+      "Block-bootstrap 1-sigma error of median diag(Mdb)")                                       \
+    X(".lat_dm_eff", &o_lat_dm_eff, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                    \
+      "Effective DM2 acting latency used [WFS B frames]")                                        \
+    X(".a_cut", &o_a_cut, FPTYPE_INT64, 0, FPFLAG_DEFAULT_OUTPUT,                                \
+      "1 if WFS A frames were cut by window edges")                                              \
+    X(".b_per_win", &o_b_per_win, FPTYPE_INT64, 0, FPFLAG_DEFAULT_OUTPUT,                        \
+      "WFS B frames per aligned window")                                                         \
+    X(".lag0_used", &o_lag0_used, FPTYPE_INT64, 0, FPFLAG_DEFAULT_OUTPUT,                        \
+      "First IV instrument lag used [windows]")
 
 MILK_PARAMS_DEFINE(mlt_sysid, FPS_PARAMS_SYSID);
 
@@ -882,6 +971,63 @@ static errno_t sysid_run(void)
         return RETURN_FAILURE;
     }
 
+    int use_ivdiff = (p_method[0] == '\0' || strcmp(p_method, "ivdiff") == 0);
+    if (!use_ivdiff && strcmp(p_method, "whiten") != 0)
+    {
+        fprintf(stderr, "ERROR: unknown sysid method '%s' (use ivdiff|whiten)\n", p_method);
+        free(A);
+        free(B);
+        free(D);
+        return RETURN_FAILURE;
+    }
+
+    mlt_iv_align_info al_info;
+    memset(&al_info, 0, sizeof(al_info));
+    al_info.window_s   = (p_fs_hz > 1e-6) ? (1.0 / p_fs_hz) : 0.001;
+    al_info.lag0_auto  = 2;
+    al_info.b_per_win  = 1;
+    al_info.lat_dm_eff = (p_dm_lag_fr >= 0.0) ? p_dm_lag_fr : p_lag_db_fr;
+
+    int have_timing = (p_a_t[0] != '\0' && p_b_t[0] != '\0' && p_d_t[0] != '\0');
+    if (have_timing)
+    {
+        mlt_iv_align_cfg acfg;
+        memset(&acfg, 0, sizeof(acfg));
+        acfg.per_a_s      = p_per_a_s;
+        acfg.per_b_s      = p_per_b_s;
+        acfg.b_offset_us  = p_b_offset_us;
+        acfg.clock_mode   = p_clock_mode;
+        acfg.n_b_ovr      = p_n_b;
+        acfg.anchor_ovr   = p_anchor;
+        acfg.interp_order = (p_interp_order == 1) ? 1 : 0;
+        acfg.dm_kernel    = p_dm_kernel;
+        acfg.dm_lag_fr    = p_dm_lag_fr;
+        acfg.lag0_ovr     = p_lag0;
+        acfg.nlag         = p_nlag;
+        acfg.iv_ridge_a   = p_iv_ridge_a;
+
+        double *Aw = NULL;
+        double *Bw = NULL;
+        double *Dw = NULL;
+        if (mlt_iv_align_raw(A, nA, dA, p_a_t, B, nB, dB, p_b_t, D, nD, dD, p_d_t, &acfg, &Aw, &Bw,
+                             &Dw, &al_info) != RETURN_SUCCESS)
+        {
+            free(A);
+            free(B);
+            free(D);
+            return RETURN_FAILURE;
+        }
+        free(A);
+        free(B);
+        free(D);
+        A  = Aw;
+        B  = Bw;
+        D  = Dw;
+        nA = al_info.n_win;
+        nB = al_info.n_win;
+        nD = al_info.n_win;
+    }
+
     size_t N = nA;
     if (nB < N)
     {
@@ -899,6 +1045,12 @@ static errno_t sysid_run(void)
         free(D);
         return RETURN_FAILURE;
     }
+
+    double fs_eff    = (al_info.window_s > 1e-9) ? (1.0 / al_info.window_s) : p_fs_hz;
+    double lag_db_fr = have_timing ? al_info.lat_dm_eff : p_lag_db_fr;
+    double lag_db_ms = (have_timing && al_info.per_b_s > 0.0)
+                           ? (lag_db_fr * al_info.per_b_s * 1e3)
+                           : p_lag_db_ms;
 
     double tf = p_train_frac;
     if (tf < 0.2)
@@ -987,7 +1139,11 @@ static errno_t sysid_run(void)
     double *eta_d_raw    = (double *) calloc(dD, sizeof(double));
     double *eta_d_white  = (double *) calloc(dD, sizeof(double));
     double *mdb_diag_raw = (double *) calloc(d_diag, sizeof(double));
+    double *mdb_diag_w   = (double *) calloc(d_diag, sizeof(double));
     double *mdb_diag     = (double *) calloc(d_diag, sizeof(double));
+    double *usable_frac  = (double *) calloc(d_diag, sizeof(double));
+    double *og_se        = (double *) calloc(d_diag, sizeof(double));
+    double *c_iv         = (double *) calloc(d_diag, sizeof(double));
     double *r2_b_w       = (double *) calloc(dB, sizeof(double));
     double *r2_ol_raw    = (double *) calloc(dB, sizeof(double));
     double *r2_a_raw     = (double *) calloc(dA, sizeof(double));
@@ -1001,8 +1157,8 @@ static errno_t sysid_run(void)
         !Dw_tr || !Aw_te || !Bw_te || !Dw_te || !Aw_fl || !Bw_fl || !Dw_fl || !Saa || !Sdd ||
         !Sbb || !Sad || !Sba || !Sbd || !Mab_tr || !Mdb_tr || !Mab_raw || !Mdb_raw || !Mab_fl ||
         !Mdb_fl || !Mba_tr || !Mda_tr || !Mba_fl || !Mda_fl || !Mda_virt || !eta_d_raw ||
-        !eta_d_white || !mdb_diag_raw || !mdb_diag || !r2_b_w || !r2_ol_raw || !r2_a_raw ||
-        !r2_a_w || !b0 || !a0 || !og_selfrm)
+        !eta_d_white || !mdb_diag_raw || !mdb_diag_w || !mdb_diag || !usable_frac || !og_se ||
+        !c_iv || !r2_b_w || !r2_ol_raw || !r2_a_raw || !r2_a_w || !b0 || !a0 || !og_selfrm)
     {
         fprintf(stderr, "ERROR: sysid memory allocation failed\n");
         free(A);
@@ -1052,7 +1208,11 @@ static errno_t sysid_run(void)
         free(eta_d_raw);
         free(eta_d_white);
         free(mdb_diag_raw);
+        free(mdb_diag_w);
         free(mdb_diag);
+        free(usable_frac);
+        free(og_se);
+        free(c_iv);
         free(r2_b_w);
         free(r2_ol_raw);
         free(r2_a_raw);
@@ -1276,6 +1436,113 @@ static errno_t sysid_run(void)
     {
         Mda_virt[i] = -Mda_fl[i];
     }
+    for (size_t i = 0; i < d_diag; i++)
+    {
+        mdb_diag_w[i] = Mdb_fl[i * dD + i];
+    }
+    stats_median_iqr(mdb_diag_w, d_diag, &o_mdb_diag_w, NULL);
+
+    /* 7. Differenced Lagged-A 2SLS + block bootstrap + multivariate level-IV (default mode). */
+    int lag0_used = (p_lag0 > 0) ? (int) p_lag0 : (int) al_info.lag0_auto;
+    int nlag_used = (p_nlag >= 2 && p_nlag <= 32) ? (int) p_nlag : 8;
+    o_usable_med  = 0.0;
+    o_usable_ok   = 1;
+    o_og_se_med   = 0.0;
+    o_mdb_med_se  = 0.0;
+    o_lat_dm_eff  = lag_db_fr;
+    o_a_cut       = al_info.a_cut;
+    o_b_per_win   = al_info.b_per_win;
+    o_lag0_used   = lag0_used;
+
+    if (use_ivdiff)
+    {
+        double *g_start_v = (double *) malloc(d_diag * sizeof(double));
+        double *g_tr_v    = (double *) calloc(d_diag, sizeof(double));
+        double *Mab_iv_tr = (double *) calloc(dB * dA, sizeof(double));
+        double *Mba_iv_tr = (double *) calloc(dA * dB, sizeof(double));
+        double *Mda_iv_tr = (double *) calloc(dA * dD, sizeof(double));
+        double *Mdb_iv_tr = (double *) calloc(dB * dD, sizeof(double));
+        if (g_start_v != NULL)
+        {
+            for (size_t m = 0; m < d_diag; m++)
+            {
+                if (p_g_start > 0.0)
+                {
+                    g_start_v[m] = p_g_start;
+                }
+                else if (isfinite(mdb_diag_w[m]) && mdb_diag_w[m] > 0.15 && mdb_diag_w[m] < 2.0)
+                {
+                    g_start_v[m] = mdb_diag_w[m];
+                }
+                else
+                {
+                    g_start_v[m] = 0.75;
+                }
+            }
+
+            /* Training-split IV fit for strictly out-of-sample OL & virtual-A R2 metrics. */
+            if (g_tr_v && Mab_iv_tr && Mba_iv_tr && Mda_iv_tr && Mdb_iv_tr &&
+                mlt_ivdiff_estimate(Ac_tr, Bc_tr, Dc_tr, n_tr, dA, dB, dD, g_start_v, lag0_used,
+                                    nlag_used, p_iv_ridge_a, 0, 1, 0, g_tr_v, NULL, NULL, NULL,
+                                    NULL) == RETURN_SUCCESS)
+            {
+                for (size_t m = 0; m < d_diag; m++)
+                {
+                    Mdb_iv_tr[m * dD + m] = g_tr_v[m];
+                }
+                if (mlt_iv_level_matrices(Ac_tr, Bc_tr, Dc_tr, n_tr, dA, dB, dD, g_tr_v, Mab_iv_tr,
+                                          Mba_iv_tr, Mda_iv_tr) == RETURN_SUCCESS)
+                {
+                    double *Mda_neg = (double *) malloc(dA * dD * sizeof(double));
+                    o_r2_ol_raw_med = eval_r2_ol(Ac_te, Bc_te, Dc_te, Mab_iv_tr, Mdb_iv_tr, n_te,
+                                                 dA, dB, dD, r2_ol_raw);
+                    if (Mda_neg != NULL)
+                    {
+                        for (size_t i = 0; i < dA * dD; i++)
+                        {
+                            Mda_neg[i] = -Mda_iv_tr[i];
+                        }
+                        (void) eval_r2_two(Bc_te, Dc_te, Ac_te, Mba_iv_tr, Mda_neg, n_te, dB, dD,
+                                           dA, r2_a_raw);
+                        stats_median_iqr(r2_a_raw, d_ov_a, &o_r2_a_raw_med, NULL);
+                        free(Mda_neg);
+                    }
+                }
+            }
+
+            /* Full-window IV diff + 100 ms circular block bootstrap + level-IV matrices. */
+            int blk_len = (int) llround((p_boot_block_ms * 1e-3) * fs_eff);
+            if (blk_len < 4)
+            {
+                blk_len = 4;
+            }
+            if (mlt_ivdiff_estimate(Ac_fl, Bc_fl, Dc_fl, N, dA, dB, dD, g_start_v, lag0_used,
+                                    nlag_used, p_iv_ridge_a, (int) p_n_boot, blk_len,
+                                    (uint64_t) p_boot_seed, mdb_diag, c_iv, usable_frac, og_se,
+                                    &o_mdb_med_se) == RETURN_SUCCESS)
+            {
+                memset(Mdb_fl, 0, dB * dD * sizeof(double));
+                for (size_t m = 0; m < d_diag; m++)
+                {
+                    Mdb_fl[m * dD + m] = mdb_diag[m];
+                }
+                if (mlt_iv_level_matrices(Ac_fl, Bc_fl, Dc_fl, N, dA, dB, dD, mdb_diag, Mab_fl,
+                                          Mba_fl, Mda_virt) == RETURN_SUCCESS)
+                {
+                    for (size_t i = 0; i < dA * dD; i++)
+                    {
+                        Mda_fl[i] = -Mda_virt[i];
+                    }
+                }
+            }
+            free(g_start_v);
+        }
+        free(g_tr_v);
+        free(Mab_iv_tr);
+        free(Mba_iv_tr);
+        free(Mda_iv_tr);
+        free(Mdb_iv_tr);
+    }
 
     /* Static differential NCPA intercepts b0 and a0 from full-window means. */
     memcpy(b0, muB_fl, dB * sizeof(double));
@@ -1317,7 +1584,21 @@ static errno_t sysid_run(void)
     }
     o_mdb_offdiag = (off_n > 0) ? sqrt(off_s2 / (double) off_n) : 0.0;
     stats_median_iqr(eta_d_white, dD, &o_eta_d_white, NULL);
-    stats_median_iqr(mdb_diag, d_diag, &o_mdb_diag_med, &o_mdb_diag_iqr);
+    size_t m_lo = (use_ivdiff && d_diag >= 12) ? 2 : 0;
+    stats_median_iqr(mdb_diag + m_lo, d_diag - m_lo, &o_mdb_diag_med, &o_mdb_diag_iqr);
+    if (use_ivdiff)
+    {
+        stats_median_iqr(usable_frac + m_lo, d_diag - m_lo, &o_usable_med, NULL);
+        stats_median_iqr(og_se + m_lo, d_diag - m_lo, &o_og_se_med, NULL);
+        o_usable_ok = (o_usable_med >= p_usable_thr) ? 1 : 0;
+        if (!o_usable_ok)
+        {
+            fprintf(stderr,
+                    "WARNING: mlt.sysid median usable_frac=%.2f%% < %.2f%% "
+                    "(instruments too weak/old; do not apply blindly)\n",
+                    100.0 * o_usable_med, 100.0 * p_usable_thr);
+        }
+    }
 
     double *Mdb_cross = (double *) malloc(dB * dD * sizeof(double));
     if (Mdb_cross != NULL)
@@ -1362,19 +1643,19 @@ static errno_t sysid_run(void)
         { "REGA", 'D', best_ra, 0, "", "Selected A relative ridge" },
         { "REGD", 'D', best_rd, 0, "", "Selected D relative ridge" },
         { "LAGABMS", 'D', p_lag_ab_ms, 0, "", "A->B lag [ms]" },
-        { "LAGDBMS", 'D', p_lag_db_ms, 0, "", "D->B lag [ms]" },
+        { "LAGDBMS", 'D', lag_db_ms, 0, "", "D->B lag [ms]" },
     };
 
     char fpath[MLT_PATH_MAX];
-    long ax_ab[2]   = { (long) dA, (long) dB };
-    long ax_db[2]   = { (long) dD, (long) dB };
-    long ax_ba[2]   = { (long) dB, (long) dA };
-    long ax_da[2]   = { (long) dD, (long) dA };
-    long ax_va[2]   = { (long) dA, 1L };
-    long ax_vb[2]   = { (long) dB, 1L };
-    long ax_vd[2]   = { (long) dD, 1L };
+    long ax_ab[2]    = { (long) dA, (long) dB };
+    long ax_db[2]    = { (long) dD, (long) dB };
+    long ax_ba[2]    = { (long) dB, (long) dA };
+    long ax_da[2]    = { (long) dD, (long) dA };
+    long ax_va[2]    = { (long) dA, 1L };
+    long ax_vb[2]    = { (long) dB, 1L };
+    long ax_vd[2]    = { (long) dD, 1L };
     long ax_vdiag[2] = { (long) d_diag, 1L };
-    long ax_taps[2] = { (long) (w_ord + 1), 1L };
+    long ax_taps[2]  = { (long) (w_ord + 1), 1L };
 
     snprintf(fpath, sizeof(fpath), "%s/Mab.fits", p_outdir);
     write_f64_as_fits(fpath, Mab_fl, 2, ax_ab, kws, 6);
@@ -1398,6 +1679,17 @@ static errno_t sysid_run(void)
     write_f64_as_fits(fpath, mdb_diag, 2, ax_vdiag, kws, 6);
     snprintf(fpath, sizeof(fpath), "%s/mdb_diag_raw.fits", p_outdir);
     write_f64_as_fits(fpath, mdb_diag_raw, 2, ax_vdiag, kws, 6);
+    snprintf(fpath, sizeof(fpath), "%s/mdb_diag_white.fits", p_outdir);
+    write_f64_as_fits(fpath, mdb_diag_w, 2, ax_vdiag, kws, 6);
+    if (use_ivdiff)
+    {
+        snprintf(fpath, sizeof(fpath), "%s/usable_frac.fits", p_outdir);
+        write_f64_as_fits(fpath, usable_frac, 2, ax_vdiag, kws, 6);
+        snprintf(fpath, sizeof(fpath), "%s/og_se.fits", p_outdir);
+        write_f64_as_fits(fpath, og_se, 2, ax_vdiag, kws, 6);
+        snprintf(fpath, sizeof(fpath), "%s/c_iv.fits", p_outdir);
+        write_f64_as_fits(fpath, c_iv, 2, ax_vdiag, kws, 6);
+    }
     snprintf(fpath, sizeof(fpath), "%s/r2_b_w.fits", p_outdir);
     write_f64_as_fits(fpath, r2_b_w, 2, ax_vb, kws, 6);
     snprintf(fpath, sizeof(fpath), "%s/r2_ol_raw.fits", p_outdir);
@@ -1419,6 +1711,7 @@ static errno_t sysid_run(void)
     {
         fprintf(jfp, "{\n");
         fprintf(jfp, "  \"enabled\": true,\n");
+        fprintf(jfp, "  \"method\": \"%s\",\n", use_ivdiff ? "ivdiff" : "whiten");
         fprintf(jfp, "  \"nframes\": %zu,\n", N);
         fprintf(jfp, "  \"n_train\": %zu,\n", n_tr);
         fprintf(jfp, "  \"n_test\": %zu,\n", n_te);
@@ -1433,19 +1726,30 @@ static errno_t sysid_run(void)
             fprintf(jfp, "%s%.6f", (m > 0) ? ", " : "", taps[m]);
         }
         fprintf(jfp, "],\n");
-        fprintf(jfp, "  \"fs_hz\": %.4f,\n", p_fs_hz);
+        fprintf(jfp, "  \"fs_hz\": %.4f,\n", fs_eff);
         fprintf(jfp, "  \"lag_ab_ms\": %.4f,\n", p_lag_ab_ms);
-        fprintf(jfp, "  \"lag_db_ms\": %.4f,\n", p_lag_db_ms);
+        fprintf(jfp, "  \"lag_db_ms\": %.4f,\n", lag_db_ms);
         fprintf(jfp, "  \"lag_ab_fr\": %.4f,\n", p_lag_ab_fr);
-        fprintf(jfp, "  \"lag_db_fr\": %.4f,\n", p_lag_db_fr);
+        fprintf(jfp, "  \"lag_db_fr\": %.4f,\n", lag_db_fr);
+        fprintf(jfp, "  \"lat_dm_eff\": %.4f,\n", o_lat_dm_eff);
+        fprintf(jfp, "  \"used_dm_kernel\": %s,\n", al_info.used_dm_kernel ? "true" : "false");
+        fprintf(jfp, "  \"a_cut\": %s,\n", o_a_cut ? "true" : "false");
+        fprintf(jfp, "  \"b_per_win\": %lld,\n", (long long) o_b_per_win);
+        fprintf(jfp, "  \"lag0_used\": %lld,\n", (long long) o_lag0_used);
+        fprintf(jfp, "  \"nlag\": %d,\n", nlag_used);
         fprintf(jfp, "  \"reg_a_opt\": %.6g,\n", o_reg_a_opt);
         fprintf(jfp, "  \"reg_d_opt\": %.6g,\n", o_reg_d_opt);
         fprintf(jfp, "  \"eta_d_raw_med\": %.6f,\n", o_eta_d_raw);
         fprintf(jfp, "  \"eta_d_white_med\": %.6f,\n", o_eta_d_white);
         fprintf(jfp, "  \"mdb_diag_raw_med\": %.6f,\n", o_mdb_diag_raw);
+        fprintf(jfp, "  \"mdb_diag_white_med\": %.6f,\n", o_mdb_diag_w);
         fprintf(jfp, "  \"mdb_diag_med\": %.6f,\n", o_mdb_diag_med);
         fprintf(jfp, "  \"mdb_diag_iqr\": %.6f,\n", o_mdb_diag_iqr);
         fprintf(jfp, "  \"mdb_offdiag_rms\": %.6f,\n", o_mdb_offdiag);
+        fprintf(jfp, "  \"usable_med\": %.6f,\n", o_usable_med);
+        fprintf(jfp, "  \"usable_ok\": %s,\n", o_usable_ok ? "true" : "false");
+        fprintf(jfp, "  \"og_se_med\": %.6f,\n", o_og_se_med);
+        fprintf(jfp, "  \"mdb_med_se\": %.6f,\n", o_mdb_med_se);
         fprintf(jfp, "  \"r2_b_w_med\": %.6f,\n", o_r2_b_w_med);
         fprintf(jfp, "  \"r2_ol_raw_med\": %.6f,\n", o_r2_ol_raw_med);
         fprintf(jfp, "  \"r2_a_raw_med\": %.6f,\n", o_r2_a_raw_med);
@@ -1464,6 +1768,7 @@ static errno_t sysid_run(void)
         FILE *fp = fopen(p_outreport, "w");
         if (fp != NULL)
         {
+            fprintf(fp, "method=%s\n", use_ivdiff ? "ivdiff" : "whiten");
             fprintf(fp, "nframes=%zu\n", N);
             fprintf(fp, "n_train=%zu\n", n_tr);
             fprintf(fp, "n_test=%zu\n", n_te);
@@ -1472,17 +1777,27 @@ static errno_t sysid_run(void)
             fprintf(fp, "dim_d=%zu\n", dD);
             fprintf(fp, "whiten_order=%d\n", w_ord);
             fprintf(fp, "whiten_ridge=%.6g\n", p_whiten_ridge);
-            fprintf(fp, "fs_hz=%.4f\n", p_fs_hz);
+            fprintf(fp, "fs_hz=%.4f\n", fs_eff);
             fprintf(fp, "lag_ab_ms=%.4f\n", p_lag_ab_ms);
-            fprintf(fp, "lag_db_ms=%.4f\n", p_lag_db_ms);
+            fprintf(fp, "lag_db_ms=%.4f\n", lag_db_ms);
+            fprintf(fp, "lat_dm_eff=%.4f\n", o_lat_dm_eff);
+            fprintf(fp, "used_dm_kernel=%d\n", al_info.used_dm_kernel);
+            fprintf(fp, "a_cut=%lld\n", (long long) o_a_cut);
+            fprintf(fp, "b_per_win=%lld\n", (long long) o_b_per_win);
+            fprintf(fp, "lag0_used=%lld\n", (long long) o_lag0_used);
             fprintf(fp, "reg_a_opt=%.6g\n", o_reg_a_opt);
             fprintf(fp, "reg_d_opt=%.6g\n", o_reg_d_opt);
             fprintf(fp, "eta_d_raw=%.6f\n", o_eta_d_raw);
             fprintf(fp, "eta_d_white=%.6f\n", o_eta_d_white);
             fprintf(fp, "mdb_diag_raw=%.6f\n", o_mdb_diag_raw);
+            fprintf(fp, "mdb_diag_white=%.6f\n", o_mdb_diag_w);
             fprintf(fp, "mdb_diag_med=%.6f\n", o_mdb_diag_med);
             fprintf(fp, "mdb_diag_iqr=%.6f\n", o_mdb_diag_iqr);
             fprintf(fp, "mdb_offdiag=%.6f\n", o_mdb_offdiag);
+            fprintf(fp, "usable_med=%.6f\n", o_usable_med);
+            fprintf(fp, "usable_ok=%lld\n", (long long) o_usable_ok);
+            fprintf(fp, "og_se_med=%.6f\n", o_og_se_med);
+            fprintf(fp, "mdb_med_se=%.6f\n", o_mdb_med_se);
             fprintf(fp, "r2_b_w_med=%.6f\n", o_r2_b_w_med);
             fprintf(fp, "r2_ol_raw_med=%.6f\n", o_r2_ol_raw_med);
             fprintf(fp, "r2_a_raw_med=%.6f\n", o_r2_a_raw_med);
@@ -1498,10 +1813,23 @@ static errno_t sysid_run(void)
 
     if (!dcquiet)
     {
-        printf("mlt.sysid: N=%zu (dA=%zu dB=%zu dD=%zu) AR(%d) eta_D=%.3f->%.3f "
-               "diag(Mdb)=%.3f->%.3f (off=%.4f) R2(B_w=%.3f OL=%.3f A=%.3f)\n",
-               N, dA, dB, dD, w_ord, o_eta_d_raw, o_eta_d_white, o_mdb_diag_raw, o_mdb_diag_med,
-               o_mdb_offdiag, o_r2_b_w_med, o_r2_ol_raw_med, o_r2_a_raw_med);
+        if (use_ivdiff)
+        {
+            printf("mlt.sysid[ivdiff]: N=%zu (dA=%zu dB=%zu dD=%zu, bwin=%lld cut=%lld "
+                   "lag0=%lld lat=%.2f) diag(Mdb)=%.3f (IQR=%.3f SE=%.3f Wz=%.3f) "
+                   "usable=%.1f%%[%s] R2(OL=%.3f A=%.3f)\n",
+                   N, dA, dB, dD, (long long) o_b_per_win, (long long) o_a_cut,
+                   (long long) o_lag0_used, o_lat_dm_eff, o_mdb_diag_med, o_mdb_diag_iqr,
+                   o_og_se_med, o_mdb_diag_w, 100.0 * o_usable_med, o_usable_ok ? "OK" : "LOW",
+                   o_r2_ol_raw_med, o_r2_a_raw_med);
+        }
+        else
+        {
+            printf("mlt.sysid[whiten]: N=%zu (dA=%zu dB=%zu dD=%zu) AR(%d) eta_D=%.3f->%.3f "
+                   "diag(Mdb)=%.3f->%.3f (off=%.4f) R2(B_w=%.3f OL=%.3f A=%.3f)\n",
+                   N, dA, dB, dD, w_ord, o_eta_d_raw, o_eta_d_white, o_mdb_diag_raw, o_mdb_diag_med,
+                   o_mdb_offdiag, o_r2_b_w_med, o_r2_ol_raw_med, o_r2_a_raw_med);
+        }
     }
 
     free(A);
@@ -1551,7 +1879,11 @@ static errno_t sysid_run(void)
     free(eta_d_raw);
     free(eta_d_white);
     free(mdb_diag_raw);
+    free(mdb_diag_w);
     free(mdb_diag);
+    free(usable_frac);
+    free(og_se);
+    free(c_iv);
     free(r2_b_w);
     free(r2_ol_raw);
     free(r2_a_raw);

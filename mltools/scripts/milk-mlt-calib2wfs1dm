@@ -11,13 +11,13 @@ case "${1-}" in
         exit 0
         ;;
     -h2|--help-description)
-        echo "Synchronize two WFS streams (A, B) and an inter-stage DM stream (D), apply a shared causal AR(p) whitening filter W(z), and solve B = Mab A + Mdb D + b0 and virtual upstream A = Mba B - Mda_virt D + a0."
+        echo "Calibrate B = Mab A + Mdb D + b0 and virtual upstream A = Mba B - Mda_virt D + a0 via exposure-aligned Differenced Lagged-A 2SLS (ivdiff, default, with Stage-2 H_eff DM kernel and block bootstrap) or legacy AR(p) whitening (whiten)."
         exit 0
         ;;
     -h|--help|-hm|--help-mono)
         cat <<'EOF'
 Usage: milk-mlt-calib2wfs1dm <tlmdir> <outdir> [stream_a] [stream_b] [stream_d] [options...]
-   or: milk-mlt-calib2wfs1dm .tlmdir=<dir> .outdir=<out> [.whiten_order=4] ...
+   or: milk-mlt-calib2wfs1dm .tlmdir=<dir> .outdir=<out> [.method=ivdiff] [.dm_kernel=H_mimo.fits] ...
 
 Calibrate 2-WFS + 1-DM linear response matrices via mlt.calib2wfs1dm (mlt.sysid).
 EOF

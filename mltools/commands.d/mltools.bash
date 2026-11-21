@@ -1850,7 +1850,7 @@ mlt.calib2wfs1dm() {
           'stream_a:str=aol1_modevalWFS:upstream WFS A stream prefix' \
           'stream_b:str=aol2_modevalWFS:downstream WFS B stream prefix' \
           'stream_d:str=aol2_modevalDM:inter-stage DM D stream prefix' \
-          'max_modes_a:int=60:max leading channels of A (0=all)' \
+          'max_modes_a:int=160:max leading channels of A (0=all)' \
           'max_modes_b:int=40:max leading channels of B (0=all)' \
           'max_modes_d:int=40:max leading channels of D (0=all)' \
           'lag_ab_fr:str=auto:A->B lag in B-frames (or auto)' \
@@ -1865,12 +1865,23 @@ mlt.calib2wfs1dm() {
           'tstart:str=:optional start time bound' \
           'tend:str=:optional end time bound' \
           'maxframes:int=0:maximum frames from reference stream (0=all)' \
-          'tsrc:str=auto:timestamp source (auto|acq|log)' -- "$@"
+          'tsrc:str=auto:timestamp source (auto|acq|log)' \
+          'method:str=ivdiff:estimator method (ivdiff|whiten)' \
+          'dm_kernel:str=:optional Stage-2 dynamic DM kernel (H_mimo.fits or H_diag.fits)' \
+          'b_offset_us:float=0.0:configured WFS B clock offset relative to WFS A [us]' \
+          'per_a_s:float=0.0:physical WFS A exposure period [s] (0=auto)' \
+          'per_b_s:float=0.0:physical WFS B exposure period [s] (0=auto)' \
+          'clock_mode:str=auto:exposure clock mode (auto|counter|hw)' \
+          'lag0:int=0:first IV instrument lag in windows (0=auto)' \
+          'nlag:int=8:number of IV instrument lags' \
+          'n_boot:int=200:block-bootstrap replicates (0=off)' \
+          'anchor:int=-1:override first WFS B frame index (-1=auto)' \
+          'g_start:float=0.0:optional scalar starting gain (<=0=auto)' -- "$@"
 
     mkdir -p "${outdir}" || return 1
     local -a __links=()
     local __da="${tlmdir}" __db="${dirb:-${tlmdir}}" __dd="${dird:-${tlmdir}}"
-    local __sda __sdb __sdd __sout __srep __s_cal="" __s_sky=""
+    local __sda __sdb __sdd __sout __srep __s_cal="" __s_sky="" __s_kern=""
     __mlt_short_path __sda "${__da}" __links || { __mlt_cleanup __links; return 1; }
     __mlt_short_path __sdb "${__db}" __links || { __mlt_cleanup __links; return 1; }
     __mlt_short_path __sdd "${__dd}" __links || { __mlt_cleanup __links; return 1; }
@@ -1882,6 +1893,27 @@ mlt.calib2wfs1dm() {
         __mlt_short_path __s_cal "${selfrm_cal}" __links
     [[ -n "${selfrm_sky}" && -f "${selfrm_sky}" ]] && \
         __mlt_short_path __s_sky "${selfrm_sky}" __links
+    if [[ -n "${dm_kernel}" ]]; then
+        if [[ -f "${dm_kernel}" ]]; then
+            __mlt_short_path __s_kern "${dm_kernel}" __links
+        else
+            __s_kern="${dm_kernel}"
+        fi
+    fi
+
+    # Auto-read physical exposure periods from telemetry_manifest.env when available
+    local __eff_per_a="${per_a_s}" __eff_per_b="${per_b_s}"
+    if [[ -f "${__da}/telemetry_manifest.env" ]]; then
+        local __m_fs1="" __m_fs2=""
+        __m_fs1="$(awk -F'"' '/^TLM_FS1=/{print $2}' "${__da}/telemetry_manifest.env" 2>/dev/null)"
+        __m_fs2="$(awk -F'"' '/^TLM_FS2=/{print $2}' "${__da}/telemetry_manifest.env" 2>/dev/null)"
+        if [[ -n "${__m_fs1}" ]] && (( $(@calc -v __z "(${__eff_per_a}) <= 0.0"; echo "${__z}") )); then
+            @calc -v __eff_per_a "1.0 / f64(${__m_fs1})"
+        fi
+        if [[ -n "${__m_fs2}" ]] && (( $(@calc -v __z "(${__eff_per_b}) <= 0.0"; echo "${__z}") )); then
+            @calc -v __eff_per_b "1.0 / f64(${__m_fs2})"
+        fi
+    fi
 
     local __use_ts="${tstart}" __use_te="${tend}"
     if [[ -z "${__use_ts}" && -z "${__use_te}" ]]; then
@@ -1969,10 +2001,69 @@ mlt.calib2wfs1dm() {
     "
     __ref_is_a=${__ref_is_a%.*}
 
+    local __rc=0
+    if [[ "${method}" == "ivdiff" ]]; then
+        local __dm_lag_arg="-1.0"
+        [[ "${lag_db_fr}" != "auto" ]] && __dm_lag_arg="${lag_db_fr}"
+        local -a __scmd=(
+            mlt.sysid
+            ".a=_mlt_cAs"
+            ".b=_mlt_cBs"
+            ".d=_mlt_cDs"
+            ".a_t=_mlt_cA_t"
+            ".b_t=_mlt_cB_t"
+            ".d_t=_mlt_cD_t"
+            ".method=ivdiff"
+            ".outdir=${__sout}"
+            ".outreport=${__srep}"
+            ".max_modes_a=${__ka}"
+            ".max_modes_b=${__kb}"
+            ".max_modes_d=${__kd}"
+            ".whiten_order=${whiten_order}"
+            ".whiten_ridge=${whiten_ridge}"
+            ".train_frac=${train_frac}"
+            ".per_a_s=${__eff_per_a}"
+            ".per_b_s=${__eff_per_b}"
+            ".b_offset_us=${b_offset_us}"
+            ".clock_mode=${clock_mode}"
+            ".dm_lag_fr=${__dm_lag_arg}"
+            ".lag0=${lag0}"
+            ".nlag=${nlag}"
+            ".n_boot=${n_boot}"
+            ".anchor=${anchor}"
+            ".g_start=${g_start}"
+        )
+        [[ -n "${__s_kern}" ]] && __scmd+=(".dm_kernel=${__s_kern}")
+        [[ -n "${__s_cal}" ]] && __scmd+=(".selfrm_cal=${__s_cal}")
+        [[ -n "${__s_sky}" ]] && __scmd+=(".selfrm_sky=${__s_sky}")
+
+        "${__scmd[@]}"
+        __rc=$?
+
+        if (( __rc == 0 )) && [[ -f "${outdir}/sysid_summary.txt" ]]; then
+            local -A __ivkv=()
+            __mlt_read_kv "${outdir}/sysid_summary.txt" __ivkv
+            {
+                echo "stream_a=${stream_a}"
+                echo "stream_b=${stream_b}"
+                echo "stream_d=${stream_d}"
+                echo "lag_ab_fr=0.0"
+                echo "lag_db_fr=${__ivkv[lat_dm_eff]:-0}"
+                echo "fps_a=${__fps_a}"
+                echo "fps_b=${__fps_b}"
+                echo "ref_timeline=window_ivdiff"
+            } >> "${outdir}/sysid_summary.txt"
+        fi
+
+        __mlt_rm_images _mlt_cAs _mlt_cBs _mlt_cDs _mlt_cA_t _mlt_cB_t _mlt_cD_t
+        __mlt_cleanup __links
+        return ${__rc}
+    fi
+
     local __fs_ref="${__fps_b}"
     (( __ref_is_a )) && __fs_ref="${__fps_a}"
 
-    # Helper to align (A, B, D) onto common reference timeline at (lag_ab_fr, lag_db_fr) [B-frames]
+    # Legacy whiten mode: align (A, B, D) onto common reference timeline via tlmsync + lag scan
     __mlt_sync_abd_pair() {
         local __lab_fr="$1" __ldb_fr="$2"
         local __lab_s __ldb_s __l_d_on_a
@@ -2048,6 +2139,7 @@ mlt.calib2wfs1dm() {
                 for __cand_ab in "${__ab_cands[@]}"; do
                     if __mlt_sync_abd_pair "${__cand_ab}" "${__cand_db}"; then
                         if mlt.sysid ".a=_mlt_Aal" ".b=_mlt_Bal" ".d=_mlt_Dal" \
+                            ".method=whiten" \
                             ".outdir=${__tmp_dir}" ".outreport=${__tmp_rep}" \
                             ".max_modes_a=${__scan_a}" ".max_modes_b=${__scan_b}" \
                             ".max_modes_d=${__scan_d}" \
@@ -2093,6 +2185,7 @@ mlt.calib2wfs1dm() {
         ".a=_mlt_Aal"
         ".b=_mlt_Bal"
         ".d=_mlt_Dal"
+        ".method=whiten"
         ".outdir=${__sout}"
         ".outreport=${__srep}"
         ".max_modes_a=${__ka}"
@@ -2113,7 +2206,7 @@ mlt.calib2wfs1dm() {
     [[ -n "${__s_sky}" ]] && __scmd+=(".selfrm_sky=${__s_sky}")
 
     "${__scmd[@]}"
-    local __rc=$?
+    __rc=$?
 
     if (( __rc == 0 )) && [[ -f "${outdir}/sysid_summary.txt" ]]; then
         {
@@ -2132,4 +2225,73 @@ mlt.calib2wfs1dm() {
         _mlt_Aal _mlt_Bal _mlt_Dal _mlt_As0 _mlt_Bs0 _mlt_Ds0
     __mlt_cleanup __links
     return ${__rc}
+}
+
+# Apply calibrated 2WFS1DM outputs live to Stage-2 loop (aolN_mWFSfact & acquWFS-N.WFSzpogain)
+mlt.apply2wfs1dm() {
+    @args 'caldir:str:output directory produced by mlt.calib2wfs1dm' \
+          'loop_num:int=2:target Stage-2 CACAO loop index N' \
+          'zpo_safety:float=0.95:safety multiplier on WFSzpogain (<1 prevents ZPO overshoot)' \
+          'g_min:float=0.25:lower clamp on applied optical gain' \
+          'g_max:float=1.50:upper clamp on applied optical gain' \
+          'force:int=0:apply even if usable_ok health gate is 0' -- "$@"
+
+    local __rep="${caldir}/sysid_summary.txt"
+    local __mdb="${caldir}/mdb_diag.fits"
+    if [[ ! -f "${__rep}" || ! -f "${__mdb}" ]]; then
+        echo "mlt.apply2wfs1dm: missing sysid_summary.txt or mdb_diag.fits in ${caldir}" >&2
+        return 1
+    fi
+
+    local -A __kv=()
+    __mlt_read_kv "${__rep}" __kv
+    local __uok="${__kv[usable_ok]:-1}"
+    if (( ! force )) && [[ "${__uok}" == "0" ]]; then
+        echo "mlt.apply2wfs1dm: health gate BLOCKED apply (usable_med=${__kv[usable_med]:-0});" \
+             "pass .force=1 to override" >&2
+        return 2
+    fi
+
+    local __gmed="${__kv[mdb_diag_med]:-1.0}"
+    local __zpo_g="1.0"
+    @calc -v __zpo_g \
+        "_g = clamp(f64(${__gmed}) * f64(${zpo_safety}), f64(${g_min}), f64(${g_max})); _g"
+
+    local __acqu="acquWFS-${loop_num}"
+    if [[ -f "${MILK_SHM_DIR:-/milk/shm}/${__acqu}.fps.shm" ]]; then
+        milk-fps-set -q "${__acqu}.WFSzpogain=${__zpo_g}" || return 1
+    elif @exists "f.${__acqu}.WFSzpogain"; then
+        @set "f.${__acqu}.WFSzpogain=${__zpo_g}"
+    fi
+
+    local __mwfs="aol${loop_num}_mWFSfact"
+    if @exists "s.${__mwfs}"; then
+        iofits.loadfits "${__mdb}" _mlt_gvec 2 >/dev/null || return 1
+        local __ng=0 __nm=0
+        @calc -v __ng,__nm "s._mlt_gvec.xsize; s.${__mwfs}.xsize"
+        __ng=${__ng%.*}
+        __nm=${__nm%.*}
+        local __nfill=$(( __ng < __nm ? __ng : __nm ))
+        @calc "
+            _gm = clamp(f64(${__gmed}), f64(${g_min}), f64(${g_max}));
+            _inv_med = f32(1.0 / _gm);
+            s.${__mwfs}[*] = _inv_med;
+            _gc = clamp(f64(_mlt_gvec[0:$(( __nfill - 1 )), 0]), f64(${g_min}), f64(${g_max}));
+            s.${__mwfs}[0:$(( __nfill - 1 ))] = f32(1.0 / _gc);
+        " || { __mlt_rm_images _mlt_gvec; return 1; }
+        if (( __nfill >= 4 )); then
+            # Guard TT modes (0..1) if raw estimate fell outside plausible bounds
+            @calc "
+                _g0 = f64(_mlt_gvec[0, 0]);
+                _g1 = f64(_mlt_gvec[1, 0]);
+                _gm = clamp(f64(${__gmed}), f64(${g_min}), f64(${g_max}));
+                s.${__mwfs}[0] = f32(1.0 / ((_g0 >= f64(${g_min}) && _g0 <= f64(${g_max})) ? _g0 : _gm));
+                s.${__mwfs}[1] = f32(1.0 / ((_g1 >= f64(${g_min}) && _g1 <= f64(${g_max})) ? _g1 : _gm));
+            " >/dev/null 2>&1 || true
+        fi
+        __mlt_rm_images _mlt_gvec
+    fi
+
+    echo "mlt.apply2wfs1dm: loop=${loop_num} g_med=${__gmed} -> WFSzpogain=${__zpo_g}, ${__mwfs} updated"
+    return 0
 }
