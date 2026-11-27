@@ -84,9 +84,11 @@ typedef struct
     double klag;      /**< Delay of the K channel relative to I [frames of dt] */
     int    ksign;     /**< Sign of K relative to the atmosphere: +1, -1, 0 = find it */
     double og;        /**< Extra optical gain of the slopes (kmode 0), 1 = model */
-    double phapitch;  /**< Pitch of the OPD map before resampling [m] (kmode 1) */
-    double phaifc;    /**< OPD map: <0 samples the wavefront, 0 bilinear DM, 0..1 Gaussian DM */
-    int    pyr;       /**< 1: I is the 4-image sum of a pyramid WFS (apply T_I) */
+    double phapitch;    /**< Pitch of the OPD map before resampling [m] (kmode 1) */
+    double phaifc;      /**< OPD map: <0 samples the wavefront, 0 bilinear DM, 0..1 Gaussian DM */
+    double dm_plate_k2; /**< Force-driven plate DM membrane stiffness (c/(p*w0))^2 (0: disp DM) */
+    double dm_plate_k4; /**< Force-driven plate DM flexural stiffness (beta/(p^2*w0))^2 (0: disp DM) */
+    int    pyr;         /**< 1: I is the 4-image sum of a pyramid WFS (apply T_I) */
     double modrad;    /**< Pyramid modulation radius [lambda/D] */
     double blur;      /**< PSF core width on the pyramid [lambda/D] */
     double corefrac;  /**< Fraction of light in PSF core (<0: auto from flux_in when pyr_coh=1) */
@@ -1049,6 +1051,21 @@ static void wl_make_gain(wl_core_t *c)
                     /* Gaussian DM commands: MTF = h (undo b2 when bil_resamp) */
                     double h = exp(-WL_PI * WL_PI * f2 * p * p / (-log(g->phaifc)));
                     rsp      = bil_resamp ? ((b2 > 0.05) ? (h / b2) : 0.0) : h;
+                }
+                if (g->dm_plate_k2 > 0.0 || g->dm_plate_k4 > 0.0)
+                {
+                    /* Force-driven continuous-facesheet plate DM static transfer function:
+                     * (1 + k2 * Lambda + k4 * Lambda^2) w_pos = u_cmd,
+                     * Lambda(f) = 4 * (sin^2(pi fx p) + sin^2(pi fy p)). */
+                    double sxp     = sin(WL_PI * fx * p);
+                    double syp     = sin(WL_PI * fy * p);
+                    double lam_act = 4.0 * (sxp * sxp + syp * syp);
+                    double stiff   = 1.0 + g->dm_plate_k2 * lam_act +
+                                     g->dm_plate_k4 * lam_act * lam_act;
+                    if (stiff > 0.0)
+                    {
+                        rsp /= stiff;
+                    }
                 }
             }
             gain = (lam > 0.0) ? (4.0 * WL_PI * WL_PI * f2 * ti * rsp / lam) : 0.0;
