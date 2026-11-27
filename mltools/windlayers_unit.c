@@ -48,6 +48,7 @@
 #include "COREMOD_memory/COREMOD_memory.h"
 
 #include "windlayers_core.h"
+#include "windlayers_pupgeom.h"
 
 #define WLU_NCOL    16
 #define WLU_NLAYOUT 3
@@ -56,17 +57,20 @@
  * 1.  PARAMETERS
  * ============================================================= */
 
-static char    p_wfs[FUNCTION_PARAMETER_STRMAXLEN]     = "";
-static char    p_pha[FUNCTION_PARAMETER_STRMAXLEN]     = "";
-static char    p_outname[FUNCTION_PARAMETER_STRMAXLEN] = "wl";
-static int32_t p_wfsmode                               = 0;
-static double  p_frate                                 = 0.0;
-static int32_t p_tbin                                  = 1;
-static double  p_diam                                  = 8.0;
-static double  p_diampix                               = 0.0;
-static char    p_pupx[FUNCTION_PARAMETER_STRMAXLEN]    = "";
-static char    p_pupy[FUNCTION_PARAMETER_STRMAXLEN]    = "";
-static double  p_maskthr                               = 0.5;
+static char    p_wfs[FUNCTION_PARAMETER_STRMAXLEN]        = "";
+static char    p_pha[FUNCTION_PARAMETER_STRMAXLEN]        = "";
+static char    p_in_pupgeom[FUNCTION_PARAMETER_STRMAXLEN] = "";
+static char    p_outname[FUNCTION_PARAMETER_STRMAXLEN]    = "wl";
+static int32_t p_wfsmode                                  = 0;
+static double  p_frate                                    = 0.0;
+static int32_t p_tbin                                     = 1;
+static double  p_diam                                     = 8.0;
+static double  p_diampix                                  = 0.0;
+static char    p_pupx[FUNCTION_PARAMETER_STRMAXLEN]       = "";
+static char    p_pupy[FUNCTION_PARAMETER_STRMAXLEN]       = "";
+static int32_t p_autocal_pup                              = 1;
+static double  p_bg                                       = -1.0;
+static double  p_maskthr                                  = 0.5;
 static double  p_twarm                                 = 1.0;
 static double  p_tmean                                 = 5.0;
 static double  p_lagmax                                = 0.6;
@@ -96,6 +100,8 @@ static double  p_phacy                                 = 0.0;
 static int32_t p_phaorient                             = 0;
 static double  p_phalag                                = 0.0;
 static double  p_phaifc                                = -1.0;
+static double  p_dm_plate_k2                           = 0.0;
+static double  p_dm_plate_k4                           = 0.0;
 static int32_t p_dbgmaps                               = 0;
 static char    p_report[FUNCTION_PARAMETER_STRMAXLEN]  = "";
 static int32_t p_reset                                 = 0;
@@ -110,6 +116,8 @@ static int64_t o_zvalid   = 0;
 static int64_t o_ngaps    = 0;
 static int64_t o_npix     = 0;
 static double  o_dx       = 0.0;
+static double  o_diampix  = 0.0;
+static double  o_bg       = 0.0;
 static double  o_corefrac = 1.0;
 static double  o_fluxin   = 1.0;
 static double  o_speed[WLU_NLAYOUT];
@@ -131,9 +139,15 @@ static double  o_z[WLU_NLAYOUT];
     X(".diampix", &p_diampix, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                            \
       "Pupil diameter [pixels of the intensity map] (0: from the mask)")                          \
     X(".pupx", p_pupx, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                                    \
-      "Pyramid: x centres of the 4 pupil images \"a,b,c,d\" [pix] (empty: quadrants)")            \
+      "Pyramid: x centres of the 4 pupil images \"a,b,c,d\" [pix] (empty: auto/quadrants)")       \
     X(".pupy", p_pupy, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                                    \
       "Pyramid: y centres of the 4 pupil images, same order")                                     \
+    X(".in_pupgeom", p_in_pupgeom, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                        \
+      "Pyramid: optional [4x4] SHM pupil geometry stream (xc,yc,rout,corr)")                      \
+    X(".autocal_pup", &p_autocal_pup, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT,                      \
+      "Pyramid: auto-detect 4 pupil centres via temporal-variance minimization")                  \
+    X(".bg", &p_bg, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                                      \
+      "Camera dark/bias pedestal [ADU] (<0: auto corner avg in PyWFS mode, 0: none)")             \
     X(".maskthr", &p_maskthr, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                            \
       "Pupil mask threshold [fraction of the bright level]")                                      \
     X(".twarm", &p_twarm, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                                \
@@ -190,6 +204,10 @@ static double  o_z[WLU_NLAYOUT];
       "Delay of .pha behind the WFS intensity [WFS frames]")                                      \
     X(".phaifc", &p_phaifc, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                              \
       ".pha is: <0 the wavefront, 0 a bilinear surface, 0..1 DM commands (coupling)")             \
+    X(".dm_plate_k2", &p_dm_plate_k2, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                    \
+      "Force-driven plate DM membrane stiffness (c/(p*w0))^2 (0: disp DM)")                       \
+    X(".dm_plate_k4", &p_dm_plate_k4, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT,                    \
+      "Force-driven plate DM flexural stiffness (beta/(p^2*w0))^2 (0: disp DM)")                  \
     X(".dbgmaps", &p_dbgmaps, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT,                              \
       "Post the two analysed maps as streams")                                                    \
     X(".report", p_report, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT, "Text report file (optional)") \
@@ -207,6 +225,10 @@ static double  o_z[WLU_NLAYOUT];
     X(".res.ngaps", &o_ngaps, FPTYPE_INT64, 0, FPFLAG_DEFAULT_OUTPUT, "Live: frame gaps seen")    \
     X(".res.npix", &o_npix, FPTYPE_INT64, 0, FPFLAG_DEFAULT_OUTPUT, "Pixels in the pupil mask")   \
     X(".res.dx", &o_dx, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT, "Pixel pitch [m]")              \
+    X(".res.diampix", &o_diampix, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                       \
+      "Effective pupil diameter [pix]")                                                           \
+    X(".res.bg", &o_bg, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                                 \
+      "Camera dark/bias pedestal subtracted [ADU]")                                               \
     X(".res.corefrac", &o_corefrac, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                     \
       "Pyramid PSF core fraction used (auto or manual)")                                          \
     X(".res.fluxin", &o_fluxin, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT,                         \
@@ -236,9 +258,15 @@ typedef struct
     int        sy0[4];       /**< y origin */
     double     fx0[4];       /**< Fractional x origin (when subpix == 1) */
     double     fy0[4];       /**< Fractional y origin */
-    int        subpix;       /**< 1: bilinear sub-pixel cut-out extraction */
+    int        subpix;       /**< 1: bicubic sub-pixel cut-out extraction */
     int        shx[4];       /**< 1: cut-out is on the high-x side */
     int        shy[4];       /**< 1: cut-out is on the high-y side */
+    double     pup_cx[4];    /**< Active 4 pupil x centres [pix] */
+    double     pup_cy[4];    /**< Active 4 pupil y centres [pix] */
+    double     pup_rout[4];  /**< Active 4 pupil outer radii [pix] (0 if unknown) */
+    int        have_pupgeom; /**< 1: geometry set from pupx/pupy, in_pupgeom, or autocal */
+    double     auto_diampix; /**< Pupil diameter [pix] inferred from pup_rout (0 if unknown) */
+    double     bg_est;       /**< Active camera dark/bias pedestal subtracted [ADU] */
     int        kmode;        /**< 0: slopes, 1: OPD map */
     int        pnx, pny;     /**< OPD map size */
     int       *rptr;         /**< CSR row starts of the OPD resampling [n * n + 1] */
@@ -279,7 +307,9 @@ typedef struct
     int             th_busy; /**< Worker is processing */
     int             th_ana;  /**< Analyse after this block */
     int             th_quit;
-    IMGID      o_vk, o_vi, o_vx, o_lay, o_im, o_km;
+    IMGID      img_pupgeom;
+    uint64_t   pupgeom_cnt0;
+    IMGID      o_vk, o_vi, o_vx, o_lay, o_im, o_km, o_pupgeom;
 } wlu_t;
 
 /* ================================================================
@@ -422,6 +452,181 @@ static void wlu_post(PROCESSINFO *pinfo, IMGID *out, IMAGE *in)
     }
 }
 
+/** @brief Estimate camera dark/bias pedestal from the 4 outer corners of a WFS frame. */
+static double wlu_corner_bg(const float *f, int fw, int fh)
+{
+    int cb = ((fw < fh) ? fw : fh) / 12;
+    if (cb < 2) cb = 2;
+    if (cb > 8) cb = 8;
+    double sum = 0.0;
+    size_t cnt = 0u;
+    for (int y = 0; y < cb; y++)
+    {
+        const float *rt = f + (size_t) y * (size_t) fw;
+        const float *rb = f + (size_t) (fh - 1 - y) * (size_t) fw;
+        for (int x = 0; x < cb; x++)
+        {
+            sum += (double) rt[x] + (double) rt[fw - 1 - x];
+            sum += (double) rb[x] + (double) rb[fw - 1 - x];
+            cnt += 4u;
+        }
+    }
+    return (cnt > 0u) ? (sum / (double) cnt) : 0.0;
+}
+
+/** @brief Torn-safe read of a [>=3 x 4] SHM pupil geometry image: row q = [xc, yc, rout, (corr)]. */
+static int wlu_read_pupgeom_shm(const IMAGE *im,
+                                int          fw,
+                                int          fh,
+                                double       cx[4],
+                                double       cy[4],
+                                double       rout[4])
+{
+    if (im == NULL || im->md == NULL || im->md->naxis < 2 || im->md->size[0] < 3u ||
+        im->md->size[1] < 4u)
+    {
+        return -1;
+    }
+    const uint32_t ncol = im->md->size[0];
+    double         tx[4], ty[4], tr[4];
+    int            ok = 0;
+    for (int attempt = 0; attempt < 4; attempt++)
+    {
+        uint64_t c0 = im->md->cnt0;
+        uint8_t  w0 = im->md->write;
+        for (int q = 0; q < 4; q++)
+        {
+            size_t off = (size_t) q * (size_t) ncol;
+            if (im->md->datatype == _DATATYPE_FLOAT)
+            {
+                tx[q] = (double) im->array.F[off + 0u];
+                ty[q] = (double) im->array.F[off + 1u];
+                tr[q] = (double) im->array.F[off + 2u];
+            }
+            else if (im->md->datatype == _DATATYPE_DOUBLE)
+            {
+                tx[q] = im->array.D[off + 0u];
+                ty[q] = im->array.D[off + 1u];
+                tr[q] = im->array.D[off + 2u];
+            }
+            else
+            {
+                return -1;
+            }
+        }
+        uint8_t  w1 = im->md->write;
+        uint64_t c1 = im->md->cnt0;
+        if (w0 == 0u && w1 == 0u && c0 == c1)
+        {
+            ok = 1;
+            break;
+        }
+    }
+    if (!ok)
+    {
+        return -1;
+    }
+    for (int q = 0; q < 4; q++)
+    {
+        if (!isfinite(tx[q]) || !isfinite(ty[q]) || !isfinite(tr[q]) || tx[q] < 2.0 ||
+            ty[q] < 2.0 || tx[q] > (double) (fw - 3) || ty[q] > (double) (fh - 3) || tr[q] < 2.0)
+        {
+            return -1;
+        }
+        cx[q]   = tx[q];
+        cy[q]   = ty[q];
+        rout[q] = tr[q];
+    }
+    return 0;
+}
+
+/** @brief Configure Pyramid WFS 4-pupil cut-outs from explicit (cx, cy, optional rout). */
+static int wlu_setup_geometry_coords(wlu_t       *u,
+                                     const double cx[4],
+                                     const double cy[4],
+                                     const double rout[4])
+{
+    int    n  = (u->fw < u->fh ? u->fw : u->fh) / 2;
+    double mx = 0.25 * (cx[0] + cx[1] + cx[2] + cx[3]);
+    double my = 0.25 * (cy[0] + cy[1] + cy[2] + cy[3]);
+    for (int q = 0; q < 4; q++)
+    {
+        double room = fmin(fmin(cx[q] + 0.5, u->fw - 0.5 - cx[q]),
+                           fmin(cy[q] + 0.5, u->fh - 0.5 - cy[q]));
+        double sep_min = 1e30;
+        for (int r = 0; r < 4; r++)
+        {
+            if (r == q) continue;
+            double d = fmax(fabs(cx[q] - cx[r]), fabs(cy[q] - cy[r]));
+            if (d < sep_min) sep_min = d;
+        }
+        room = fmin(room, 0.5 * sep_min);
+        int m = (int) floor(2.0 * room);
+        if (m < n)
+        {
+            n = m;
+        }
+        u->shx[q] = (cx[q] > mx);
+        u->shy[q] = (cy[q] > my);
+    }
+    while (n >= 8)
+    {
+        int subpix = 0;
+        int fits   = 1;
+        for (int q = 0; q < 4; q++)
+        {
+            u->fx0[q] = cx[q] - 0.5 * (n - 1);
+            u->fy0[q] = cy[q] - 0.5 * (n - 1);
+            u->sx0[q] = (int) lround(u->fx0[q]);
+            u->sy0[q] = (int) lround(u->fy0[q]);
+            if (fabs(u->fx0[q] - u->sx0[q]) > 1e-3 || fabs(u->fy0[q] - u->sy0[q]) > 1e-3)
+            {
+                subpix = 1;
+            }
+        }
+        for (int q = 0; q < 4; q++)
+        {
+            int xlo = subpix ? (int) floor(u->fx0[q]) : u->sx0[q];
+            int ylo = subpix ? (int) floor(u->fy0[q]) : u->sy0[q];
+            int xhi = subpix ? ((int) ceil(u->fx0[q]) + n) : (u->sx0[q] + n);
+            int yhi = subpix ? ((int) ceil(u->fy0[q]) + n) : (u->sy0[q] + n);
+            if (xlo < 0 || ylo < 0 || xhi > u->fw || yhi > u->fh)
+            {
+                fits = 0;
+                break;
+            }
+        }
+        if (fits)
+        {
+            u->subpix = subpix;
+            break;
+        }
+        n--;
+    }
+    if (n < 8)
+    {
+        printf("[windlayers] ERROR: pupil cut-out (%d px) too small or leaves frame\n", n);
+        return -1;
+    }
+    u->n            = n;
+    u->have_pupgeom = 1;
+    double rsum     = 0.0;
+    int    rcnt     = 0;
+    for (int q = 0; q < 4; q++)
+    {
+        u->pup_cx[q]   = cx[q];
+        u->pup_cy[q]   = cy[q];
+        u->pup_rout[q] = (rout != NULL && rout[q] > 0.0) ? rout[q] : 0.0;
+        if (u->pup_rout[q] > 2.0)
+        {
+            rsum += u->pup_rout[q];
+            rcnt++;
+        }
+    }
+    u->auto_diampix = (rcnt == 4) ? (2.0 * (rsum / 4.0)) : 0.0;
+    return 0;
+}
+
 /** @brief Set up the pupil cut-outs of the WFS frame. Return 0, or -1 on bad geometry. */
 static int wlu_setup_geometry(wlu_t *u)
 {
@@ -435,8 +640,7 @@ static int wlu_setup_geometry(wlu_t *u)
         u->n = u->fw;
         return 0;
     }
-    double cx[4], cy[4];
-    int    n = u->fw / 2;
+    double cx[4], cy[4], rout[4] = { 0.0, 0.0, 0.0, 0.0 };
     if (p_pupx[0] != '\0' && p_pupy[0] != '\0')
     {
         if (sscanf(p_pupx, "%lf,%lf,%lf,%lf", &cx[0], &cx[1], &cx[2], &cx[3]) != 4 ||
@@ -445,69 +649,111 @@ static int wlu_setup_geometry(wlu_t *u)
             printf("[windlayers] ERROR: .pupx / .pupy need 4 comma-separated values\n");
             return -1;
         }
-        /* largest square cut-out that stays in the frame and off the neighbouring images:
-         * the 4 images sit on a 2 x 2 grid around their common centre (mx, my) */
-        double mx = 0.25 * (cx[0] + cx[1] + cx[2] + cx[3]);
-        double my = 0.25 * (cy[0] + cy[1] + cy[2] + cy[3]);
-        for (int q = 0; q < 4; q++)
-        {
-            double room = fmin(fmin(cx[q] + 0.5, u->fw - 0.5 - cx[q]),
-                               fmin(cy[q] + 0.5, u->fh - 0.5 - cy[q]));
-            room        = fmin(room, fmin(fabs(cx[q] - mx), fabs(cy[q] - my)));
-            int m       = (int) floor(2.0 * room);
-            if (m < n)
-            {
-                n = m;
-            }
-            u->shx[q] = (cx[q] > mx);
-            u->shy[q] = (cy[q] > my);
-        }
-        u->subpix = 0;
-        for (int q = 0; q < 4; q++)
-        {
-            u->fx0[q] = cx[q] - 0.5 * (n - 1);
-            u->fy0[q] = cy[q] - 0.5 * (n - 1);
-            u->sx0[q] = (int) lround(u->fx0[q]);
-            u->sy0[q] = (int) lround(u->fy0[q]);
-            if (fabs(u->fx0[q] - u->sx0[q]) > 1e-3 || fabs(u->fy0[q] - u->sy0[q]) > 1e-3)
-            {
-                u->subpix = 1;
-            }
-        }
+        return wlu_setup_geometry_coords(u, cx, cy, NULL);
     }
-    else
+    if (u->img_pupgeom.ID != -1 &&
+        wlu_read_pupgeom_shm(u->img_pupgeom.im, u->fw, u->fh, cx, cy, rout) == 0)
     {
-        if ((u->fw & 1) || u->fw != u->fh)
-        {
-            printf("[windlayers] ERROR: quadrant split needs an even square frame (%d x %d)\n",
-                   u->fw, u->fh);
-            return -1;
-        }
-        u->subpix = 0;
-        for (int q = 0; q < 4; q++)
-        {
-            u->shx[q] = q & 1;
-            u->shy[q] = (q >> 1) & 1;
-            u->sx0[q] = u->shx[q] * n;
-            u->sy0[q] = u->shy[q] * n;
-            u->fx0[q] = (double) u->sx0[q];
-            u->fy0[q] = (double) u->sy0[q];
-        }
+        u->pupgeom_cnt0 = u->img_pupgeom.md->cnt0;
+        return wlu_setup_geometry_coords(u, cx, cy, rout);
     }
+    /* Geometric quadrant fallback (may be replaced later by autocal or live in_pupgeom) */
+    int n = ((u->fw < u->fh) ? u->fw : u->fh) / 2;
+    if (n < 8 || ((u->fw & 1) || u->fw != u->fh))
+    {
+        if (p_autocal_pup || p_in_pupgeom[0] != '\0')
+        {
+            /* Non-square frame: provisional centered 2x2 grid until autocal/in_pupgeom locks */
+            u->subpix = 0;
+            u->n      = n;
+            for (int q = 0; q < 4; q++)
+            {
+                u->shx[q]      = q & 1;
+                u->shy[q]      = (q >> 1) & 1;
+                u->sx0[q]      = u->shx[q] * (u->fw - n);
+                u->sy0[q]      = u->shy[q] * (u->fh - n);
+                u->fx0[q]      = (double) u->sx0[q];
+                u->fy0[q]      = (double) u->sy0[q];
+                u->pup_cx[q]   = u->fx0[q] + 0.5 * (n - 1);
+                u->pup_cy[q]   = u->fy0[q] + 0.5 * (n - 1);
+                u->pup_rout[q] = 0.0;
+            }
+            u->have_pupgeom = 0;
+            u->auto_diampix = 0.0;
+            return (n >= 8) ? 0 : -1;
+        }
+        printf("[windlayers] ERROR: quadrant split needs an even square frame (%d x %d)\n", u->fw,
+               u->fh);
+        return -1;
+    }
+    u->subpix = 0;
     for (int q = 0; q < 4; q++)
     {
-        int xlo = u->subpix ? (int) floor(u->fx0[q]) : u->sx0[q];
-        int ylo = u->subpix ? (int) floor(u->fy0[q]) : u->sy0[q];
-        int xhi = u->subpix ? ((int) ceil(u->fx0[q]) + n) : (u->sx0[q] + n);
-        int yhi = u->subpix ? ((int) ceil(u->fy0[q]) + n) : (u->sy0[q] + n);
-        if (n < 8 || xlo < 0 || ylo < 0 || xhi > u->fw || yhi > u->fh)
-        {
-            printf("[windlayers] ERROR: pupil cut-out %d (%d px at %.1f,%.1f) leaves the frame\n",
-                   q, n, u->fx0[q], u->fy0[q]);
-            return -1;
-        }
+        u->shx[q]      = q & 1;
+        u->shy[q]      = (q >> 1) & 1;
+        u->sx0[q]      = u->shx[q] * n;
+        u->sy0[q]      = u->shy[q] * n;
+        u->fx0[q]      = (double) u->sx0[q];
+        u->fy0[q]      = (double) u->sy0[q];
+        u->pup_cx[q]   = u->fx0[q] + 0.5 * (n - 1);
+        u->pup_cy[q]   = u->fy0[q] + 0.5 * (n - 1);
+        u->pup_rout[q] = 0.0;
     }
-    u->n = n;
+    u->n            = n;
+    u->have_pupgeom = 0;
+    u->auto_diampix = 0.0;
+    return 0;
+}
+
+/** @brief Free and (re)allocate the n x n pupil-grid working buffers and reset accumulators. */
+static int wlu_alloc_grid(wlu_t *u)
+{
+    free(u->rptr);  u->rptr  = NULL;
+    free(u->ridx);  u->ridx  = NULL;
+    free(u->rwgt);  u->rwgt  = NULL;
+    free(u->rsum);  u->rsum  = NULL;
+    free(u->acc_i); u->acc_i = NULL;
+    free(u->acc_a); u->acc_a = NULL;
+    free(u->acc_b); u->acc_b = NULL;
+    free(u->mean_i); u->mean_i = NULL;
+    free(u->mean_a); u->mean_a = NULL;
+    free(u->mean_b); u->mean_b = NULL;
+    free(u->mask_i); u->mask_i = NULL;
+    free(u->mask_k); u->mask_k = NULL;
+    free(u->imap);  u->imap  = NULL;
+    free(u->kmap);  u->kmap  = NULL;
+    free(u->work);  u->work  = NULL;
+    if (u->core != NULL)
+    {
+        wl_destroy(u->core);
+        u->core = NULL;
+    }
+    const size_t np = (size_t) u->n * (size_t) u->n;
+    u->acc_i        = (double *) calloc(np, sizeof(double));
+    u->acc_a        = (double *) calloc(np, sizeof(double));
+    u->acc_b        = (double *) calloc(np, sizeof(double));
+    u->mean_i       = (double *) calloc(np, sizeof(double));
+    u->mean_a       = (double *) calloc(np, sizeof(double));
+    u->mean_b       = (double *) calloc(np, sizeof(double));
+    u->mask_i       = (float *) calloc(np, sizeof(float));
+    u->mask_k       = (float *) calloc(np, sizeof(float));
+    u->imap         = (float *) calloc(np, sizeof(float));
+    u->kmap         = (float *) calloc(np, sizeof(float));
+    if (u->pmean != NULL)
+    {
+        memset(u->pmean, 0, sizeof(double) * (size_t) u->pnx * (size_t) u->pny);
+    }
+    u->npmean             = 0;
+    u->nacc               = 0;
+    u->nmean              = 0;
+    u->acc_tot            = 0.0;
+    u->mean_tot           = 0.0;
+    u->blocks_at_analysis = 0;
+    if (!u->acc_i || !u->acc_a || !u->acc_b || !u->mean_i || !u->mean_a || !u->mean_b ||
+        !u->mask_i || !u->mask_k || !u->imap || !u->kmap)
+    {
+        return -1;
+    }
     return 0;
 }
 
@@ -646,17 +892,23 @@ static int wlu_ingest(wlu_t *u)
         memset(u->acc_b, 0, sizeof(double) * np);
     }
     const size_t nfw = (size_t) u->fw * u->fh;
-    double       ftot = 0.0;
+    double       bg  = (p_bg >= 0.0) ? p_bg : ((p_wfsmode == 0) ? wlu_corner_bg(f, u->fw, u->fh) : 0.0);
+    u->bg_est        = bg;
+    double ftot      = 0.0;
     for (size_t i = 0; i < nfw; i++)
     {
-        ftot += f[i];
+        ftot += (double) f[i] - bg;
+    }
+    if (ftot < 0.0)
+    {
+        ftot = 0.0;
     }
     u->acc_tot += ftot;
     if (p_wfsmode != 0)
     {
         for (size_t i = 0; i < np; i++)
         {
-            u->acc_i[i] += f[i];
+            u->acc_i[i] += (double) f[i] - bg;
         }
     }
     else
@@ -668,16 +920,17 @@ static int wlu_ingest(wlu_t *u)
                 double tot = 0.0, hx = 0.0, hy = 0.0;
                 for (int q = 0; q < 4; q++)
                 {
-                    double v = u->subpix
-                                   ? wlu_bicubic_f(f, u->fw, u->fh, u->fx0[q] + x, u->fy0[q] + y)
-                                   : (double) f[(size_t) (u->sy0[q] + y) * u->fw + u->sx0[q] + x];
+                    double v = (u->subpix
+                                    ? wlu_bicubic_f(f, u->fw, u->fh, u->fx0[q] + x, u->fy0[q] + y)
+                                    : (double) f[(size_t) (u->sy0[q] + y) * u->fw + u->sx0[q] + x]) -
+                               bg;
                     tot += v;
                     hx  += u->shx[q] ? v : -v;
                     hy  += u->shy[q] ? v : -v;
                 }
                 size_t i = (size_t) y * n + x;
                 u->acc_i[i] += tot;
-                if (u->kmode == 0 && tot > 0.0)
+                if (u->kmode == 0 && tot > 1e-6)
                 {
                     u->acc_a[i] += hx / tot;
                     u->acc_b[i] += hy / tot;
@@ -800,9 +1053,14 @@ static int wlu_make_core(wlu_t *u)
         printf("[windlayers] ERROR: pupil mask has only %d pixels\n", npix);
         return -1;
     }
-    double dpix = (p_diampix > 0.0) ? p_diampix : fmax(xhi - xlo + 1, yhi - ylo + 1);
+    double dpix = (p_diampix > 0.0)
+                      ? p_diampix
+                      : ((u->auto_diampix > 4.0) ? u->auto_diampix
+                                                 : fmax(xhi - xlo + 1, yhi - ylo + 1));
     u->dx       = p_diam / dpix;
     o_dx        = u->dx;
+    o_diampix   = dpix;
+    o_bg        = u->bg_est;
     o_npix      = npix;
 
     if (u->kmode == 1)
@@ -898,9 +1156,11 @@ static int wlu_make_core(wlu_t *u)
     cfg.kmode     = u->kmode;
     cfg.klag      = (u->kmode == 1) ? (p_phalag / p_tbin) : 0.0;
     cfg.ksign     = (u->kmode == 1) ? p_phasign : 1;
-    cfg.og        = p_og;
-    cfg.phaifc    = p_phaifc;
-    cfg.pyr       = (p_wfsmode == 0);
+    cfg.og          = p_og;
+    cfg.phaifc      = p_phaifc;
+    cfg.dm_plate_k2 = (p_dm_plate_k2 > 0.0) ? p_dm_plate_k2 : 0.0;
+    cfg.dm_plate_k4 = (p_dm_plate_k4 > 0.0) ? p_dm_plate_k4 : 0.0;
+    cfg.pyr         = (p_wfsmode == 0);
     cfg.modrad    = p_modrad;
     cfg.blur      = p_blur;
     cfg.corefrac  = p_corefrac;
@@ -1041,9 +1301,22 @@ static void wlu_report(const wlu_t *u, FILE *f)
     {
         fprintf(f, "# live: %ld frame gaps, %ld blocks dropped\n", (long) o_ngaps, u->nblkdrop);
     }
-    fprintf(f, "# dx %.4f m, dt %.4f s, band %.3f-%.3f cycles/m, corefrac %.2f, distance %s\n",
-            u->dx, u->dtbin, c->cfg.fmin, c->cfg.fmax, c->corefrac_used,
+    fprintf(f, "# dx %.4f m, dt %.4f s, diampix %.2f, bg %.2f ADU, band %.3f-%.3f cycles/m, corefrac %.2f, distance %s\n",
+            u->dx, u->dtbin, o_diampix, u->bg_est, c->cfg.fmin, c->cfg.fmax, c->corefrac_used,
             u->kmode ? "calibrated by the OPD stream" : "from the slopes model (indicative)");
+    if (u->kmode && (c->cfg.dm_plate_k2 > 0.0 || c->cfg.dm_plate_k4 > 0.0))
+    {
+        fprintf(f, "# dm_plate: force-driven plate stiffness k2=%.4f k4=%.4f (phapitch=%.4f m, phaifc=%.3f)\n",
+                c->cfg.dm_plate_k2, c->cfg.dm_plate_k4, c->cfg.phapitch, c->cfg.phaifc);
+    }
+    if (p_wfsmode == 0)
+    {
+        fprintf(f, "# pupgeom: p0=(%.2f,%.2f) p1=(%.2f,%.2f) p2=(%.2f,%.2f) p3=(%.2f,%.2f) R=%.2f (%s)\n",
+                u->pup_cx[0], u->pup_cy[0], u->pup_cx[1], u->pup_cy[1], u->pup_cx[2], u->pup_cy[2],
+                u->pup_cx[3], u->pup_cy[3],
+                0.25 * (u->pup_rout[0] + u->pup_rout[1] + u->pup_rout[2] + u->pup_rout[3]),
+                u->have_pupgeom ? (u->subpix ? "subpix" : "aligned") : "quadrants");
+    }
     fprintf(f, "# %2s %7s %7s %7s %7s %7s %6s %6s %6s %6s %6s %9s %8s %6s %9s %9s\n", "l", "vx",
             "vy", "speed", "dir", "snr", "pk_k", "pk_i", "pk_x", "frac_k", "frac_i", "z[m]",
             "zerr", "coh", "z_axis", "z_diag");
@@ -1280,37 +1553,83 @@ static void wlu_free(wlu_t *u)
     free(u->kmap);
     free(u->work);
     wl_destroy(u->core);
+    if (u->img_pupgeom.ID != -1)
+    {
+        imgid_free(&u->img_pupgeom);
+    }
     imgid_free(&u->o_vk);
     imgid_free(&u->o_vi);
     imgid_free(&u->o_vx);
     imgid_free(&u->o_lay);
     imgid_free(&u->o_im);
     imgid_free(&u->o_km);
+    imgid_free(&u->o_pupgeom);
 }
 
-/** @brief Create the output streams once the estimator exists. */
+/** @brief Post the active 4-pupil geometry stream [4 x 4] (xc, yc, rout, valid). */
+static void wlu_post_pupgeom(wlu_t *u, PROCESSINFO *pinfo)
+{
+    if (u->o_pupgeom.ID == -1)
+    {
+        return;
+    }
+    u->o_pupgeom.md->write = 1;
+    float *dst             = u->o_pupgeom.im->array.F;
+    for (int q = 0; q < 4; q++)
+    {
+        float *row = dst + (size_t) q * 4u;
+        row[0]     = (float) u->pup_cx[q];
+        row[1]     = (float) u->pup_cy[q];
+        row[2]     = (float) ((u->pup_rout[q] > 0.0) ? u->pup_rout[q] : (0.5 * o_diampix));
+        row[3]     = u->have_pupgeom ? 1.0f : 0.0f;
+    }
+    wlu_post(pinfo, &u->o_pupgeom, NULL);
+}
+
+/** @brief Create the output streams once the estimator exists (idempotent on re-warm). */
 static void wlu_make_outputs(wlu_t *u)
 {
-    char      name[STRINGMAXLEN_IMAGE_NAME];
-    const int nv = u->core->nv;
-    IMGID    *vm[3]  = { &u->o_vk, &u->o_vi, &u->o_vx };
+    char        name[STRINGMAXLEN_IMAGE_NAME];
+    const int   nv    = u->core->nv;
+    IMGID      *vm[3] = { &u->o_vk, &u->o_vi, &u->o_vx };
     const char *sf[3] = { "vmapk", "vmapi", "vmapx" };
 
     for (int k = 0; k < 3; k++)
     {
-        snprintf(name, sizeof(name), "%.40s_%s", p_outname, sf[k]);
-        *vm[k] = stream_connect_create_2Df32(name, (uint32_t) nv, (uint32_t) nv);
-        image_write_keyword_D(name, "VMAX", (nv / 2) * u->core->cfg.dv, "map half-width [m/s]");
-        image_write_keyword_D(name, "DV", u->core->cfg.dv, "map step [m/s]");
+        if (vm[k]->ID == -1)
+        {
+            snprintf(name, sizeof(name), "%.40s_%s", p_outname, sf[k]);
+            *vm[k] = stream_connect_create_2Df32(name, (uint32_t) nv, (uint32_t) nv);
+            image_write_keyword_D(name, "VMAX", (nv / 2) * u->core->cfg.dv, "map half-width [m/s]");
+            image_write_keyword_D(name, "DV", u->core->cfg.dv, "map step [m/s]");
+        }
     }
-    snprintf(name, sizeof(name), "%.40s_layers", p_outname);
-    u->o_lay = stream_connect_create_2Df32(name, WLU_NCOL, WL_MAXLAYERS);
+    if (u->o_lay.ID == -1)
+    {
+        snprintf(name, sizeof(name), "%.40s_layers", p_outname);
+        u->o_lay = stream_connect_create_2Df32(name, WLU_NCOL, WL_MAXLAYERS);
+    }
+    if (p_wfsmode == 0)
+    {
+        if (u->o_pupgeom.ID == -1)
+        {
+            snprintf(name, sizeof(name), "%.40s_pupgeom", p_outname);
+            u->o_pupgeom = stream_connect_create_2Df32(name, 4u, 4u);
+        }
+        wlu_post_pupgeom(u, NULL);
+    }
     if (p_dbgmaps)
     {
-        snprintf(name, sizeof(name), "%.40s_imap", p_outname);
-        u->o_im = stream_connect_create_2Df32(name, (uint32_t) u->n, (uint32_t) u->n);
-        snprintf(name, sizeof(name), "%.40s_kmap", p_outname);
-        u->o_km = stream_connect_create_2Df32(name, (uint32_t) u->n, (uint32_t) u->n);
+        if (u->o_im.ID == -1)
+        {
+            snprintf(name, sizeof(name), "%.40s_imap", p_outname);
+            u->o_im = stream_connect_create_2Df32(name, (uint32_t) u->n, (uint32_t) u->n);
+        }
+        if (u->o_km.ID == -1)
+        {
+            snprintf(name, sizeof(name), "%.40s_kmap", p_outname);
+            u->o_km = stream_connect_create_2Df32(name, (uint32_t) u->n, (uint32_t) u->n);
+        }
     }
 }
 
@@ -1340,7 +1659,8 @@ static errno_t windlayers_compute(const MILK_RUNNABLE *self)
 {
     wlu_t u;
     memset(&u, 0, sizeof(u));
-    u.o_vk.ID = u.o_vi.ID = u.o_vx.ID = u.o_lay.ID = u.o_im.ID = u.o_km.ID = -1;
+    u.img_pupgeom.ID = -1;
+    u.o_vk.ID = u.o_vi.ID = u.o_vx.ID = u.o_lay.ID = u.o_im.ID = u.o_km.ID = u.o_pupgeom.ID = -1;
 
     IMGID img_wfs = stream_connect(p_wfs);
     if (img_wfs.ID == -1)
@@ -1385,33 +1705,72 @@ static errno_t windlayers_compute(const MILK_RUNNABLE *self)
         printf("[windlayers] ERROR: .pha must be a cube of at least %ld frames\n", nz);
         return RETURN_FAILURE;
     }
+    if (p_wfsmode == 0 && p_pupx[0] == '\0' && p_pupy[0] == '\0' && p_in_pupgeom[0] != '\0')
+    {
+        u.img_pupgeom = stream_connect(p_in_pupgeom);
+    }
     if (wlu_setup_geometry(&u) != 0)
     {
+        wlu_free(&u);
         return RETURN_FAILURE;
     }
+    if (u.have_pupgeom && u.img_pupgeom.ID != -1)
+    {
+        printf("[windlayers] geometry from SHM \"%s\": "
+               "p0=(%.2f,%.2f) p1=(%.2f,%.2f) p2=(%.2f,%.2f) p3=(%.2f,%.2f) R=%.2f -> %dx%d\n",
+               p_in_pupgeom, u.pup_cx[0], u.pup_cy[0], u.pup_cx[1], u.pup_cy[1], u.pup_cx[2],
+               u.pup_cy[2], u.pup_cx[3], u.pup_cy[3], 0.5 * u.auto_diampix, u.n, u.n);
+    }
+
+    /* Offline 3D cube: temporal-variance 4-pupil auto-calibration before Pass 0 */
+    if (iscube && p_wfsmode == 0 && !u.have_pupgeom && p_autocal_pup && nz >= 8)
+    {
+        uint32_t     ncal   = (nz > 64) ? 64u : (uint32_t) nz;
+        const size_t nfw    = (size_t) u.fw * (size_t) u.fh;
+        float       *calbuf = (float *) malloc((size_t) ncal * nfw * sizeof(float));
+        if (calbuf != NULL)
+        {
+            int ok_read = 1;
+            for (uint32_t ci = 0u; ci < ncal; ci++)
+            {
+                long sl = (long) (((uint64_t) ci * (uint64_t) nz) / ncal);
+                if (wlu_to_float(img_wfs.im, sl, calbuf + (size_t) ci * nfw) != 0)
+                {
+                    ok_read = 0;
+                    break;
+                }
+            }
+            double acx[4], acy[4], arout[4];
+            if (ok_read &&
+                wl_detect_pupils_cube(calbuf, (uint32_t) u.fw, (uint32_t) u.fh, ncal, acx, acy,
+                                      arout) == 0 &&
+                wlu_setup_geometry_coords(&u, acx, acy, arout) == 0)
+            {
+                printf("[windlayers] autocal (cube N=%u): "
+                       "p0=(%.2f,%.2f) p1=(%.2f,%.2f) p2=(%.2f,%.2f) p3=(%.2f,%.2f) R=%.2f -> %dx%d\n",
+                       ncal, acx[0], acy[0], acx[1], acy[1], acx[2], acy[2], acx[3], acy[3],
+                       arout[0], u.n, u.n);
+                fflush(stdout);
+            }
+            free(calbuf);
+        }
+    }
+
     u.dtbin = p_tbin / p_frate;
 
-    const size_t np = (size_t) u.n * u.n;
-    u.fwfs   = (float *) malloc(sizeof(float) * (size_t) u.fw * u.fh);
-    u.acc_i  = (double *) calloc(np, sizeof(double));
-    u.acc_a  = (double *) calloc(np, sizeof(double));
-    u.acc_b  = (double *) calloc(np, sizeof(double));
-    u.mean_i = (double *) calloc(np, sizeof(double));
-    u.mean_a = (double *) calloc(np, sizeof(double));
-    u.mean_b = (double *) calloc(np, sizeof(double));
-    u.mask_i = (float *) calloc(np, sizeof(float));
-    u.mask_k = (float *) calloc(np, sizeof(float));
-    u.imap   = (float *) calloc(np, sizeof(float));
-    u.kmap   = (float *) calloc(np, sizeof(float));
-    int ok   = (u.fwfs && u.acc_i && u.acc_a && u.acc_b && u.mean_i && u.mean_a && u.mean_b &&
-                u.mask_i && u.mask_k && u.imap && u.kmap);
+    u.fwfs = (float *) malloc(sizeof(float) * (size_t) u.fw * (size_t) u.fh);
+    int ok = (u.fwfs != NULL);
     if (ok && u.kmode == 1)
     {
-        u.pnx  = (int) img_pha.md->size[0];
-        u.pny  = (int) img_pha.md->size[1];
-        u.fpha  = (float *) malloc(sizeof(float) * (size_t) u.pnx * u.pny);
-        u.pmean = (double *) calloc((size_t) u.pnx * u.pny, sizeof(double));
+        u.pnx   = (int) img_pha.md->size[0];
+        u.pny   = (int) img_pha.md->size[1];
+        u.fpha  = (float *) malloc(sizeof(float) * (size_t) u.pnx * (size_t) u.pny);
+        u.pmean = (double *) calloc((size_t) u.pnx * (size_t) u.pny, sizeof(double));
         ok      = (u.fpha != NULL && u.pmean != NULL);
+    }
+    if (ok && wlu_alloc_grid(&u) != 0)
+    {
+        ok = 0;
     }
     if (!ok)
     {
@@ -1428,6 +1787,27 @@ static errno_t windlayers_compute(const MILK_RUNNABLE *self)
     long    lastcnt  = -1;
     int     warming  = 1;
     nwarm            = (nwarm < 8) ? 8 : nwarm;
+
+    /* Live temporal-variance 4-pupil autocal buffer (collected before warmup if needed) */
+    const int    watch_pupgeom = (!iscube && p_wfsmode == 0 && p_pupx[0] == '\0' &&
+                                  p_pupy[0] == '\0' && p_in_pupgeom[0] != '\0');
+    uint32_t     live_cal_cap  = (!iscube && p_wfsmode == 0 && !u.have_pupgeom && p_autocal_pup)
+                                     ? 64u
+                                     : 0u;
+    uint32_t     live_cal_cnt  = 0u;
+    uint64_t     live_cal_tick = 0u;
+    uint32_t     live_cal_str  = (uint32_t) lround(0.004 * p_frate);
+    if (live_cal_str < 1u) live_cal_str = 1u;
+    if (live_cal_str > 8u) live_cal_str = 8u;
+    float *live_cal_buf = (live_cal_cap > 0u)
+                              ? (float *) malloc((size_t) live_cal_cap * (size_t) u.fw *
+                                                 (size_t) u.fh * sizeof(float))
+                              : NULL;
+    if (live_cal_buf == NULL)
+    {
+        live_cal_cap = 0u;
+    }
+    uint64_t poll_tick = 0u;
 
     MILK_PROCINFO_INIT(self)
     MILK_PROCINFO_LOOPSTART(self)
@@ -1509,58 +1889,149 @@ static errno_t windlayers_compute(const MILK_RUNNABLE *self)
                 ret           = RETURN_FAILURE;
                 processloopOK = 0;
             }
-            else if (wlu_ingest(&u))
+            else
             {
-                if (warming)
+                /* Poll optional live .in_pupgeom SHM stream (lazily connects & hot-reconfigures) */
+                if (watch_pupgeom)
                 {
-                    wlu_mean_add(&u);
-                    if (u.nmean >= nwarm)
+                    if (u.img_pupgeom.ID == -1 && ((poll_tick % 64u) == 0u))
                     {
-                        wlu_mean_finish(&u);
-                        if (wlu_make_core(&u) != 0)
+                        u.img_pupgeom = stream_connect(p_in_pupgeom);
+                        if (u.img_pupgeom.ID != -1)
                         {
-                            ret           = RETURN_FAILURE;
-                            processloopOK = 0;
+                            u.pupgeom_cnt0 = u.img_pupgeom.md->cnt0 - 1u; /* force initial check */
                         }
-                        else
+                    }
+                    poll_tick++;
+                    if (u.img_pupgeom.ID != -1 && u.img_pupgeom.md->cnt0 != u.pupgeom_cnt0)
+                    {
+                        double ncx[4], ncy[4], nrout[4];
+                        u.pupgeom_cnt0 = u.img_pupgeom.md->cnt0;
+                        if (wlu_read_pupgeom_shm(u.img_pupgeom.im, u.fw, u.fh, ncx, ncy, nrout) == 0)
                         {
-                            wlu_make_outputs(&u);
-                            warming = 0;
-                            if (wlu_worker_start(&u) != 0)
+                            double maxd = 0.0;
+                            double rnew = 0.25 * (nrout[0] + nrout[1] + nrout[2] + nrout[3]);
+                            double rold = 0.25 * (u.pup_rout[0] + u.pup_rout[1] + u.pup_rout[2] +
+                                                  u.pup_rout[3]);
+                            for (int q = 0; q < 4; q++)
                             {
-                                ret           = RETURN_FAILURE;
-                                processloopOK = 0;
+                                double d = hypot(ncx[q] - u.pup_cx[q], ncy[q] - u.pup_cy[q]);
+                                if (d > maxd) maxd = d;
+                            }
+                            if (!u.have_pupgeom || maxd > 0.25 || fabs(rnew - rold) > 0.5)
+                            {
+                                wlu_worker_stop(&u);
+                                if (wlu_setup_geometry_coords(&u, ncx, ncy, nrout) == 0 &&
+                                    wlu_alloc_grid(&u) == 0)
+                                {
+                                    free(live_cal_buf);
+                                    live_cal_buf = NULL;
+                                    live_cal_cap = 0u;
+                                    nsub         = 0;
+                                    warming      = 1;
+                                    wlu_post_pupgeom(&u, processinfo);
+                                    printf("[windlayers] geometry updated from SHM \"%s\": "
+                                           "p0=(%.2f,%.2f) p1=(%.2f,%.2f) p2=(%.2f,%.2f) "
+                                           "p3=(%.2f,%.2f) R=%.2f -> %dx%d (re-warming)\n",
+                                           p_in_pupgeom, ncx[0], ncy[0], ncx[1], ncy[1], ncx[2],
+                                           ncy[2], ncx[3], ncy[3], rnew, u.n, u.n);
+                                    fflush(stdout);
+                                }
+                            }
+                            else if (live_cal_buf != NULL)
+                            {
+                                free(live_cal_buf);
+                                live_cal_buf = NULL;
+                                live_cal_cap = 0u;
                             }
                         }
                     }
                 }
-                else
+
+                /* Initial live temporal-variance 4-pupil autocal before warmup */
+                if (live_cal_cap > 0u && live_cal_buf != NULL)
                 {
-                    if (p_reset)
+                    if ((live_cal_tick++ % live_cal_str) == 0u)
                     {
-                        wlu_worker_wait(&u);
-                        wl_reset(u.core);
-                        u.blocks_at_analysis = 0;
-                        nsub                 = 0;
-                        p_reset              = 0;
-                    }
-                    int full   = wlu_push(&u, 1);
-                    o_nframes += p_tbin;
-                    if (p_dbgmaps)
-                    {
-                        wlu_post_maps(&u, processinfo);
-                    }
-                    if (full)
-                    {
-                        /* hand the block to the worker; analyse every .tupdate seconds */
-                        double hop = 0.5 * u.core->nt * u.dtbin;
-                        int    ana = ((nsub + 1 - u.blocks_at_analysis) * hop >= p_tupdate);
-                        if (wlu_worker_submit(&u, ana))
+                        const size_t nfw = (size_t) u.fw * (size_t) u.fh;
+                        memcpy(live_cal_buf + (size_t) live_cal_cnt * nfw, u.fwfs,
+                               nfw * sizeof(float));
+                        live_cal_cnt++;
+                        if (live_cal_cnt >= live_cal_cap)
                         {
-                            nsub++;
-                            if (ana)
+                            double acx[4], acy[4], arout[4];
+                            if (wl_detect_pupils_cube(live_cal_buf, (uint32_t) u.fw,
+                                                      (uint32_t) u.fh, live_cal_cnt, acx, acy,
+                                                      arout) == 0 &&
+                                wlu_setup_geometry_coords(&u, acx, acy, arout) == 0 &&
+                                wlu_alloc_grid(&u) == 0)
                             {
-                                u.blocks_at_analysis = nsub;
+                                printf("[windlayers] autocal (live N=%u): "
+                                       "p0=(%.2f,%.2f) p1=(%.2f,%.2f) p2=(%.2f,%.2f) "
+                                       "p3=(%.2f,%.2f) R=%.2f -> %dx%d\n",
+                                       live_cal_cnt, acx[0], acy[0], acx[1], acy[1], acx[2],
+                                       acy[2], acx[3], acy[3], arout[0], u.n, u.n);
+                                fflush(stdout);
+                            }
+                            free(live_cal_buf);
+                            live_cal_buf = NULL;
+                            live_cal_cap = 0u;
+                        }
+                    }
+                }
+                else if (wlu_ingest(&u))
+                {
+                    if (warming)
+                    {
+                        wlu_mean_add(&u);
+                        if (u.nmean >= nwarm)
+                        {
+                            wlu_mean_finish(&u);
+                            if (wlu_make_core(&u) != 0)
+                            {
+                                ret           = RETURN_FAILURE;
+                                processloopOK = 0;
+                            }
+                            else
+                            {
+                                wlu_make_outputs(&u);
+                                warming = 0;
+                                if (wlu_worker_start(&u) != 0)
+                                {
+                                    ret           = RETURN_FAILURE;
+                                    processloopOK = 0;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (p_reset)
+                        {
+                            wlu_worker_wait(&u);
+                            wl_reset(u.core);
+                            u.blocks_at_analysis = 0;
+                            nsub                 = 0;
+                            p_reset              = 0;
+                        }
+                        int full   = wlu_push(&u, 1);
+                        o_nframes += p_tbin;
+                        if (p_dbgmaps)
+                        {
+                            wlu_post_maps(&u, processinfo);
+                        }
+                        if (full)
+                        {
+                            /* hand the block to the worker; analyse every .tupdate seconds */
+                            double hop = 0.5 * u.core->nt * u.dtbin;
+                            int    ana = ((nsub + 1 - u.blocks_at_analysis) * hop >= p_tupdate);
+                            if (wlu_worker_submit(&u, ana))
+                            {
+                                nsub++;
+                                if (ana)
+                                {
+                                    u.blocks_at_analysis = nsub;
+                                }
                             }
                         }
                     }
@@ -1570,6 +2041,7 @@ static errno_t windlayers_compute(const MILK_RUNNABLE *self)
     }
     MILK_PROCINFO_END(self)
 
+    free(live_cal_buf);
     wlu_worker_stop(&u);
     if (dcfpsptr != NULL)
     {

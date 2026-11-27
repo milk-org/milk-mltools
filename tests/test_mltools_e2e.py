@@ -994,3 +994,232 @@ milk-fpsexec-iofits-saveFITS --no-procinfo -n svl exec wlt_layers "!wl_layers.fi
             for r in valid
         )
         assert ok, f"Missing layer ({vx_t},{vy_t}) @ {z_t} m in:\n{valid[:, [0, 1, 8, 10, 15]]}"
+
+
+def test_mlt_windlayers_pywfs_shifted_autocal_bg_and_in_pupgeom(milk_env, tmp_path):
+    """Verify windlayers wfsmode=0 with shifted 4 pupils + 100 ADU dark bias via autocal_pup & in_pupgeom."""
+    rng = np.random.default_rng(29)
+    nfr, nf, n = 1400, 256, 32
+    fw, fh = 80, 80
+    dxf = 0.0625
+    frate = 200.0
+    za, zb = 8000.0, 15000.0
+    sfx, sfy = 1, 0   # (12.5, 0.0) m/s
+    tfx, tfy = -1, 1  # (-12.5, 12.5) m/s
+    vax, vay = sfx * dxf * frate, sfy * dxf * frate
+    vbx, vby = tfx * dxf * frate, tfy * dxf * frate
+
+    k1 = np.fft.fftfreq(nf) * nf
+    kx, ky = np.meshgrid(k1, k1)
+    flt = np.exp(-(kx**2 + ky**2) / (2.0 * 12.0**2))
+
+    def _screen():
+        s = np.fft.ifft2(np.fft.fft2(rng.normal(size=(nf, nf))) * flt).real
+        return s * (1e-7 / np.std(s))
+
+    sa, sb = _screen(), _screen()
+    d2 = dxf * dxf
+    la = (
+        np.roll(sa, 1, axis=1) + np.roll(sa, -1, axis=1) +
+        np.roll(sa, 1, axis=0) + np.roll(sa, -1, axis=0) - 4.0 * sa
+    ) / d2
+    lb = (
+        np.roll(sb, 1, axis=1) + np.roll(sb, -1, axis=1) +
+        np.roll(sb, 1, axis=0) + np.roll(sb, -1, axis=0) - 4.0 * sb
+    ) / d2
+
+    yy, xx = np.mgrid[0:n, 0:n]
+    rr = np.hypot(xx - (n / 2.0 - 0.5), yy - (n / 2.0 - 0.5))
+    R_pix = 14.0
+    pup = ((rr <= R_pix) & (rr >= 4.0)).astype(np.float64)
+
+    # Shifted & unequally spaced 4 pupils in 80x80 frame + 100 ADU dark pedestal!
+    # True centers (BL, TL, BR, TR) off-center by (+3.5, -2.5) with non-centered sep
+    true_c = np.array([
+        [23.5, 18.5],
+        [23.5, 55.5],
+        [60.5, 18.5],
+        [60.5, 55.5],
+    ], dtype=np.float64)
+    sx_sign = [-1.0, -1.0, +1.0, +1.0]
+    sy_sign = [-1.0, +1.0, -1.0, +1.0]
+    dark_adu = 100.0
+    sig_adu = 25.0  # deliberately small compared to 100 ADU dark bias!
+
+    wfscube = np.full((nfr, fh, fw), dark_adu, dtype=np.float32)
+    pcube = np.empty((nfr, 2 * n, 2 * n), dtype=np.float32)
+
+    # Precompute integer placement offsets (exact half-integer centers on even 32x32 -> integer origin!)
+    ox = [int(round(c[0] - 0.5 * (n - 1))) for c in true_c]
+    oy = [int(round(c[1] - 0.5 * (n - 1))) for c in true_c]
+
+    for k in range(nfr):
+        ra = np.roll(np.roll(sa, sfx * k, axis=1), sfy * k, axis=0)[:128, :128]
+        rb = np.roll(np.roll(sb, tfx * k, axis=1), tfy * k, axis=0)[:128, :128]
+        qa = np.roll(np.roll(la, sfx * k, axis=1), sfy * k, axis=0)[:128, :128]
+        qb = np.roll(np.roll(lb, tfx * k, axis=1), tfy * k, axis=0)[:128, :128]
+        opd_n = (ra + rb).reshape(n, 4, n, 4).mean(axis=(1, 3))
+        qa_b = qa.reshape(n, 4, n, 4).mean(axis=(1, 3))
+        qb_b = qb.reshape(n, 4, n, 4).mean(axis=(1, 3))
+        itot = pup * (1.0 - za * qa_b - zb * qb_b)
+        # Realistic PyWFS slope modulation (~20% RMS, cancels identically in 4-pupil sum!)
+        gx = (np.roll(opd_n, -1, axis=1) - np.roll(opd_n, 1, axis=1)) * 4.0e6
+        gy = (np.roll(opd_n, -1, axis=0) - np.roll(opd_n, 1, axis=0)) * 4.0e6
+        frm = np.full((fh, fw), dark_adu, dtype=np.float64)
+        for q in range(4):
+            pq = sig_adu * 0.25 * itot * (1.0 + sx_sign[q] * gx + sy_sign[q] * gy)
+            frm[oy[q] : oy[q] + n, ox[q] : ox[q] + n] += pq
+        wfscube[k] = frm.astype(np.float32)
+        opd_b = (ra + rb).reshape(2 * n, 2, 2 * n, 2).mean(axis=(1, 3))
+        pcube[k] = (opd_b * 1e6).astype(np.float32)
+
+    pupgeom = np.column_stack([true_c[:, 0], true_c[:, 1], np.full(4, R_pix), np.ones(4)]).astype(np.float32)
+    fits.writeto(tmp_path / "pyr_wfs.fits", wfscube, overwrite=True)
+    fits.writeto(tmp_path / "pyr_pha.fits", pcube, overwrite=True)
+    fits.writeto(tmp_path / "pyr_geom.fits", pupgeom, overwrite=True)
+
+    proc_dir = tmp_path / "proc_pyr"
+    proc_dir.mkdir(exist_ok=True)
+    env = milk_env | {"MILK_PROC_DIR": str(proc_dir)}
+    script = f"""
+set -euo pipefail
+cd "{tmp_path}"
+milk-FITS2shm --no-procinfo -n ldw exec pyr_wfs.fits @S:wlp_w >/dev/null
+milk-FITS2shm --no-procinfo -n ldp exec pyr_pha.fits @S:wlp_p >/dev/null
+milk-FITS2shm --no-procinfo -n ldg exec pyr_geom.fits @S:wlp_g >/dev/null
+
+# Mode A: standalone temporal-variance autocal_pup=ON + auto corner bg=-1 + auto diampix=0
+milk-fpsexec-mlt-windlayers --no-procinfo -n wla exec \\
+    .wfs=wlp_w .pha=wlp_p .outname=wla .wfsmode=0 .autocal_pup=ON .bg=-1.0 .diampix=0.0 \\
+    .frate={frate} .diam=7.0 .phapitch=0.125 .phaunit=1e-6 .phasign=1 .vmax=30 .pyrcoh=OFF .igain=1.0 \\
+    .modrad=15.0 .blur=0.6 .fresnel=OFF >/dev/null
+milk-fpsexec-iofits-saveFITS --no-procinfo -n sva exec wla_layers "!wla_layers.fits" >/dev/null
+milk-fpsexec-iofits-saveFITS --no-procinfo -n svag exec wla_pupgeom "!wla_pupgeom.fits" >/dev/null
+
+# Mode B: direct SHM .in_pupgeom=wlp_g + explicit bg=100.0
+milk-fpsexec-mlt-windlayers --no-procinfo -n wlb exec \\
+    .wfs=wlp_w .pha=wlp_p .in_pupgeom=wlp_g .outname=wlb .wfsmode=0 .bg=100.0 .diampix=0.0 \\
+    .frate={frate} .diam=7.0 .phapitch=0.125 .phaunit=1e-6 .phasign=1 .vmax=30 .pyrcoh=OFF .igain=1.0 \\
+    .modrad=15.0 .blur=0.6 .fresnel=OFF >/dev/null
+milk-fpsexec-iofits-saveFITS --no-procinfo -n svb exec wlb_layers "!wlb_layers.fits" >/dev/null
+"""
+    res = subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=120
+    )
+    assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
+
+    # Verify autocal detected shifted pupils accurately
+    g_auto = fits.getdata(tmp_path / "wla_pupgeom.fits").astype(np.float64)
+    assert g_auto.shape == (4, 4)
+    assert np.max(np.abs(g_auto[:, 0] - true_c[:, 0])) < 0.6, f"autocal xc err: {g_auto[:, 0]} vs {true_c[:, 0]}"
+    assert np.max(np.abs(g_auto[:, 1] - true_c[:, 1])) < 0.6, f"autocal yc err: {g_auto[:, 1]} vs {true_c[:, 1]}"
+    assert np.all(np.abs(g_auto[:, 2] - R_pix) < 1.5), f"autocal Rout: {g_auto[:, 2]} vs {R_pix}"
+
+    # Verify both Mode A (autocal) and Mode B (in_pupgeom) recover both layers (vx, vy, z)
+    for tag, fn in (("autocal", "wla_layers.fits"), ("in_pupgeom", "wlb_layers.fits")):
+        tbl = fits.getdata(tmp_path / fn).astype(np.float64)
+        valid = tbl[tbl[:, 15] >= 0.5]
+        assert len(valid) >= 2, f"{tag}: expected >=2 layers, got:\n{tbl}"
+        for (vx_t, vy_t), z_t in (((vax, vay), za), ((vbx, vby), zb)):
+            ok = any(
+                np.hypot(r[0] - vx_t, r[1] - vy_t) < 0.6 and abs(r[10] / z_t - 1.0) < 0.25
+                for r in valid
+            )
+            assert ok, f"{tag}: missing ({vx_t},{vy_t}) @ {z_t} m in:\n{valid[:, [0, 1, 8, 10, 15]]}"
+
+
+def test_mlt_windlayers_force_driven_plate_dm(milk_env, tmp_path):
+    """Verify .dm_plate_k2/.dm_plate_k4 corrects force-driven plate DM commands for exact z."""
+    rng = np.random.default_rng(77)
+    n, nfr, dx, frate = 32, 480, 0.25, 250.0
+    dt = 1.0 / frate
+    # 16x16 DM grid (phapitch = 0.50 m = 2*dx) with ALPAO-like stiffness (k2=2.2, k4=0.36)
+    ndm = 16
+    k2_dm, k4_dm = 2.206558, 0.361519
+    y, x = np.mgrid[:n, :n] - 0.5 * (n - 1)
+    pup = (np.hypot(x, y) <= 14.0).astype(np.float64)
+    vax, vay, za = 12.0, -4.0, 9000.0
+    vbx, vby, zb = -6.0, 10.0, 16000.0
+
+    # Periodic 128x128 base screens (dx=0.25 m); DM grid is 64x64 (p=0.50 m) before crop to 16x16
+    nb = 128
+    fx = np.fft.fftfreq(nb, d=dx)
+    FY, FX = np.meshgrid(fx, fx, indexing="ij")
+    f2 = FX**2 + FY**2
+    f2_safe = np.where(f2 > 0, f2, 1.0)
+    amp = np.where((f2 > 0) & (np.sqrt(f2) <= 0.75 / (2 * dx)), f2_safe ** (-11.0 / 12.0), 0.0)
+
+    def make_screen(scale_m):
+        w = np.fft.fft2(rng.standard_normal((nb, nb))) * amp
+        s = np.fft.ifft2(w).real
+        s *= scale_m / np.std(s)
+        lap = np.fft.ifft2(-4.0 * np.pi**2 * f2 * np.fft.fft2(s)).real
+        return s, lap
+
+    def disc_lap(a):
+        return (
+            np.roll(a, 1, axis=0)
+            + np.roll(a, -1, axis=0)
+            + np.roll(a, 1, axis=1)
+            + np.roll(a, -1, axis=1)
+            - 4.0 * a
+        )
+
+    sa, la = make_screen(1.2e-7)
+    sb, lb = make_screen(1.2e-7)
+    icube = np.empty((nfr, n, n), dtype=np.float32)
+    ucube = np.empty((nfr, ndm, ndm), dtype=np.float32)
+
+    for k in range(nfr):
+        sfx, sfy = int(round(vax * k * dt / dx)), int(round(vay * k * dt / dx))
+        tfx, tfy = int(round(vbx * k * dt / dx)), int(round(vby * k * dt / dx))
+        ra_full = np.roll(np.roll(sa, sfx, axis=1), sfy, axis=0)
+        rb_full = np.roll(np.roll(sb, tfx, axis=1), tfy, axis=0)
+        qa = np.roll(np.roll(la, sfx, axis=1), sfy, axis=0)[:n, :n]
+        qb = np.roll(np.roll(lb, tfx, axis=1), tfy, axis=0)[:n, :n]
+        icube[k] = (pup * (1.0 - za * qa - zb * qb)).astype(np.float32)
+        # Sample displacement on full periodic 64x64 DM grid, apply force operator, then crop 16x16
+        w_full = (ra_full + rb_full).reshape(nb // 2, 2, nb // 2, 2).mean(axis=(1, 3)) * 1e6
+        Lw = disc_lap(w_full)
+        LLw = disc_lap(Lw)
+        u_full = w_full - k2_dm * Lw + k4_dm * LLw
+        ucube[k] = u_full[:ndm, :ndm].astype(np.float32)
+
+    fits.writeto(tmp_path / "pl_i.fits", icube, overwrite=True)
+    fits.writeto(tmp_path / "pl_u.fits", ucube, overwrite=True)
+    proc_dir = tmp_path / "proc_plate"
+    proc_dir.mkdir(exist_ok=True)
+    env = milk_env | {"MILK_PROC_DIR": str(proc_dir)}
+    script = f"""
+set -euo pipefail
+cd "{tmp_path}"
+milk-FITS2shm --no-procinfo -n ldi exec pl_i.fits @S:wpl_i >/dev/null
+milk-FITS2shm --no-procinfo -n ldu exec pl_u.fits @S:wpl_u >/dev/null
+milk-fpsexec-mlt-windlayers --no-procinfo -n wpl exec \\
+    .wfs=wpl_i .pha=wpl_u .outname=wpl .wfsmode=1 .bg=0.0 .diampix=28.0 \\
+    .frate={frate} .diam=7.0 .phapitch=0.50 .phaunit=1e-6 .phaifc=-1.0 \\
+    .dm_plate_k2={k2_dm} .dm_plate_k4={k4_dm} .lagmax=0.25 .phasign=1 .vmax=25 .fresnel=OFF >/dev/null
+milk-fpsexec-iofits-saveFITS --no-procinfo -n svp exec wpl_layers "!wpl_layers.fits" >/dev/null
+milk-fpsexec-mlt-windlayers --no-procinfo -n wpl0 exec \\
+    .wfs=wpl_i .pha=wpl_u .outname=wpl0 .wfsmode=1 .bg=0.0 .diampix=28.0 \\
+    .frate={frate} .diam=7.0 .phapitch=0.50 .phaunit=1e-6 .phaifc=-1.0 \\
+    .dm_plate_k2=0.0 .dm_plate_k4=0.0 .lagmax=0.25 .phasign=1 .vmax=25 .fresnel=OFF >/dev/null
+milk-fpsexec-iofits-saveFITS --no-procinfo -n svp0 exec wpl0_layers "!wpl0_layers.fits" >/dev/null
+"""
+    res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
+    tbl = fits.getdata(tmp_path / "wpl_layers.fits").astype(np.float64)
+    valid = tbl[tbl[:, 15] >= 0.5]
+    assert len(valid) >= 2, f"plate DM: expected >=2 layers, got:\n{tbl}"
+    for (vx_t, vy_t), z_t in (((vax, vay), za), ((vbx, vby), zb)):
+        ok = any(
+            np.hypot(r[0] - vx_t, r[1] - vy_t) < 0.8 and abs(r[10] / z_t - 1.0) < 0.15
+            for r in valid
+        )
+        assert ok, f"plate DM: missing ({vx_t},{vy_t}) @ {z_t} m in:\n{valid[:, [0, 1, 8, 10, 15]]}"
+    # Confirm uncalibrated (k2=k4=0) severely underestimates z on the same force-driven cube
+    tbl0 = fits.getdata(tmp_path / "wpl0_layers.fits").astype(np.float64)
+    valid0 = tbl0[tbl0[:, 15] >= 0.5]
+    assert np.max(valid0[:, 10]) < 0.35 * zb, f"expected uncalibrated z << {zb}, got {valid0[:, 10]}"
+
+
