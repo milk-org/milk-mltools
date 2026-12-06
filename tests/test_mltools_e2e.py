@@ -976,7 +976,8 @@ milk-FITS2shm --no-procinfo -n ldi exec wl_i.fits @S:wlt_i >/dev/null
 milk-FITS2shm --no-procinfo -n ldp exec wl_p.fits @S:wlt_p >/dev/null
 milk-fpsexec-mlt-windlayers --no-procinfo -n wlt exec \\
     .wfs=wlt_i .pha=wlt_p .outname=wlt .wfsmode=1 \\
-    .frate={frate} .diam=7.5 .diampix=30 .phaunit=1e-6 .phasign=1 .vmax=30 >/dev/null
+    .frate={frate} .diam=7.5 .diampix=30 .phaunit=1e-6 .phasign=1 .vmax=30 \\
+    .history=wl_hist.csv .vmap_hist=wl_vmap_hist.bin >/dev/null
 milk-fpsexec-iofits-saveFITS --no-procinfo -n svl exec wlt_layers "!wl_layers.fits" >/dev/null
 """
     res = subprocess.run(
@@ -994,6 +995,44 @@ milk-fpsexec-iofits-saveFITS --no-procinfo -n svl exec wlt_layers "!wl_layers.fi
             for r in valid
         )
         assert ok, f"Missing layer ({vx_t},{vy_t}) @ {z_t} m in:\n{valid[:, [0, 1, 8, 10, 15]]}"
+
+    # Verify per-update .history CSV output matches detected layers and 24-column schema
+    import csv
+
+    hist_p = tmp_path / "wl_hist.csv"
+    assert hist_p.is_file(), "Expected .history CSV output"
+    with hist_p.open("r", encoding="utf-8", newline="") as fh:
+        hrows = list(csv.DictReader(fh))
+    assert len(hrows) == len(valid), f"Expected {len(valid)} history rows, got {len(hrows)}"
+    assert int(hrows[0]["update_idx"]) == 1
+    assert int(hrows[0]["wfs_cnt0"]) == nfr
+    for (vx_t, vy_t) in ((vax, vay), (vbx, vby)):
+        assert any(
+            np.hypot(float(hr["vx_mps"]) - vx_t, float(hr["vy_mps"]) - vy_t) < 0.5
+            for hr in hrows
+        ), f"History CSV missing layer ({vx_t},{vy_t}): {hrows}"
+
+    # Verify quantized velocity-map filmstrip (.vmap_hist) binary header, frame record & peak alignment
+    import struct
+
+    vh_p = tmp_path / "wl_vmap_hist.bin"
+    assert vh_p.is_file(), "Expected .vmap_hist binary output"
+    raw = vh_p.read_bytes()
+    assert len(raw) >= 32 and raw[:8] == b"WLVHIST1"
+    ver, gn, nmaps, flags, vmax_h, dvo_h = struct.unpack_from("<IIIIff", raw, 8)
+    assert ver == 1 and 16 <= gn <= 80 and nmaps == 3 and (flags & 1) == 1
+    assert vmax_h >= 29.0 and dvo_h > 0.0
+    rec_sz = 48 + 3 * gn * gn
+    assert len(raw) == 32 + rec_sz
+    uid, wcnt, tint_s, ks, k0, k1, i0, i1, x0, x1 = struct.unpack_from("<qQfi6f", raw, 32)
+    assert uid == 1 and wcnt == nfr and tint_s > 0.0 and ks == 1
+    assert k1 > k0 and i1 > i0 and x1 > 0.0 and abs(x0 + x1) < 1e-6
+    vk = np.frombuffer(raw, dtype=np.uint8, count=gn * gn, offset=32 + 48).reshape(gn, gn)
+    for (vx_t, vy_t) in ((vax, vay), (vbx, vby)):
+        ox = int(round(((vx_t + vmax_h) / (2.0 * vmax_h)) * (gn - 1)))
+        oy = int(round(((vy_t + vmax_h) / (2.0 * vmax_h)) * (gn - 1)))
+        patch = vk[max(0, oy - 2) : min(gn, oy + 3), max(0, ox - 2) : min(gn, ox + 3)]
+        assert int(patch.max()) >= 180, f"Expected bright vmapk peak near ({vx_t},{vy_t}), got {patch.max()}"
 
 
 def test_mlt_windlayers_pywfs_shifted_autocal_bg_and_in_pupgeom(milk_env, tmp_path):

@@ -103,12 +103,15 @@ static double  p_phaifc                                = -1.0;
 static double  p_dm_plate_k2                           = 0.0;
 static double  p_dm_plate_k4                           = 0.0;
 static int32_t p_dbgmaps                               = 0;
-static char    p_report[FUNCTION_PARAMETER_STRMAXLEN]  = "";
+static char    p_report[FUNCTION_PARAMETER_STRMAXLEN]    = "";
+static char    p_history[FUNCTION_PARAMETER_STRMAXLEN]   = "";
+static char    p_vmap_hist[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static int32_t p_reset                                 = 0;
 static int32_t p_nthread                               = 1;
 
 static int64_t o_nframes  = 0;
 static int64_t o_nblocks  = 0;
+static int64_t o_nupdates = 0;
 static double  o_tint     = 0.0;
 static int64_t o_nlayers  = 0;
 static int64_t o_ksign    = 0;
@@ -211,12 +214,17 @@ static double  o_z[WLU_NLAYOUT];
     X(".dbgmaps", &p_dbgmaps, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT,                              \
       "Post the two analysed maps as streams")                                                    \
     X(".report", p_report, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT, "Text report file (optional)") \
+    X(".history", p_history, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                              \
+      "Live: per-update layer history CSV file (optional)")                                       \
+    X(".vmap_hist", p_vmap_hist, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                          \
+      "Live: per-update quantized velocity-map filmstrip binary file (optional)")                 \
     X(".reset", &p_reset, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                \
       "Live: set ON to forget what was accumulated")                                              \
     X(".nthread", &p_nthread, FPTYPE_INT32, 0, FPFLAG_DEFAULT_INPUT,                              \
       "Live: threads of the low-priority analysis worker (cube: all cores)")                      \
     X(".res.nframes", &o_nframes, FPTYPE_INT64, 0, FPFLAG_DEFAULT_OUTPUT, "Frames analysed")      \
     X(".res.nblocks", &o_nblocks, FPTYPE_INT64, 0, FPFLAG_DEFAULT_OUTPUT, "Blocks accumulated")   \
+    X(".res.nupdates", &o_nupdates, FPTYPE_INT64, 0, FPFLAG_DEFAULT_OUTPUT, "Analyses published") \
     X(".res.tint", &o_tint, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_OUTPUT, "Integration time [s]")     \
     X(".res.nlayers", &o_nlayers, FPTYPE_INT64, 0, FPFLAG_DEFAULT_OUTPUT, "Layers found")         \
     X(".res.ksign", &o_ksign, FPTYPE_INT64, 0, FPFLAG_DEFAULT_OUTPUT, "Sign applied to .pha")     \
@@ -307,6 +315,11 @@ typedef struct
     int             th_busy; /**< Worker is processing */
     int             th_ana;  /**< Analyse after this block */
     int             th_quit;
+    uint64_t        th_wfs_cnt0;    /**< WFS frame counter at block submission */
+    int64_t         th_nframes_cum; /**< Cumulative WFS frames analysed at submission */
+    int64_t         update_seq;     /**< Monotonic analysis update counter */
+    int             hist_hdr_done;      /**< 1: CSV header written to p_history */
+    int             vmap_hist_hdr_done; /**< 1: binary header written to p_vmap_hist */
     IMGID      img_pupgeom;
     uint64_t   pupgeom_cnt0;
     IMGID      o_vk, o_vi, o_vx, o_lay, o_im, o_km, o_pupgeom;
@@ -1341,8 +1354,234 @@ static void wlu_report(const wlu_t *u, FILE *f)
     fflush(f);
 }
 
+/** @brief Helper: print a finite double or empty string for CSV history. */
+static void wlu_csv_opt_f(FILE *f, double v, int digits)
+{
+    if (isfinite(v))
+    {
+        fprintf(f, "%.*f", digits, v);
+    }
+}
+
+/** @brief Append one analysis snapshot (one row per detected layer) to p_history CSV. */
+static void wlu_history_append(wlu_t *u, uint64_t wfs_cnt0, int64_t nframes_cum)
+{
+    if (p_history[0] == '\0')
+    {
+        return;
+    }
+    const wl_core_t *c    = u->core;
+    const char      *mode = u->hist_hdr_done ? "a" : "w";
+    FILE            *f    = fopen(p_history, mode);
+    if (f == NULL)
+    {
+        return;
+    }
+    if (!u->hist_hdr_done)
+    {
+        fprintf(f,
+                "update_idx,wfs_cnt0,nframes_cum,c_nframes,nblocks,tint_s,ksign,zvalid,"
+                "layer_idx,vx_mps,vy_mps,speed_mps,dir_deg,snr,pk_k,pk_i,pk_x,frac_k,frac_i,"
+                "z_m,zerr_m,coh,z_axis_m,z_diag_m\n");
+        u->hist_hdr_done = 1;
+    }
+    long long uid = (long long) u->update_seq;
+    if (c->nlayers <= 0)
+    {
+        fprintf(f, "%lld,%llu,%lld,%ld,%ld,%.4f,%d,%d,-1,,,,,,,,,,,,,,,\n", uid,
+                (unsigned long long) wfs_cnt0, (long long) nframes_cum, (long) c->nframes,
+                (long) c->nblk_total, c->tint_s, c->ksign_used, u->kmode);
+    }
+    else
+    {
+        for (int l = 0; l < c->nlayers; l++)
+        {
+            const wl_layer_t *L = &c->layers[l];
+            fprintf(f, "%lld,%llu,%lld,%ld,%ld,%.4f,%d,%d,%d,%.4f,%.4f,%.4f,%.2f,%.2f,%.5f,%.5f,%.5f,%.5f,%.5f,",
+                    uid, (unsigned long long) wfs_cnt0, (long long) nframes_cum, (long) c->nframes,
+                    (long) c->nblk_total, c->tint_s, c->ksign_used, u->kmode, l, L->vx, L->vy,
+                    L->speed, L->dir, L->snr, L->pk_k, L->pk_i, L->pk_x, L->frac_k, L->frac_i);
+            wlu_csv_opt_f(f, L->z, 1);
+            fputc(',', f);
+            wlu_csv_opt_f(f, L->zerr, 1);
+            fputc(',', f);
+            wlu_csv_opt_f(f, L->coh, 4);
+            fputc(',', f);
+            wlu_csv_opt_f(f, L->z_axis, 1);
+            fputc(',', f);
+            wlu_csv_opt_f(f, L->z_diag, 1);
+            fputc('\n', f);
+        }
+    }
+    fclose(f);
+}
+
+static int wlu_cmp_f32(const void *a, const void *b)
+{
+    float fa = *(const float *) a;
+    float fb = *(const float *) b;
+    return (fa > fb) - (fa < fb);
+}
+
+/** @brief Append one quantized (vmapk, vmapi, vmapx) filmstrip frame to p_vmap_hist. */
+static void wlu_vmap_hist_append(wlu_t *u, uint64_t wfs_cnt0)
+{
+    if (p_vmap_hist[0] == '\0')
+    {
+        return;
+    }
+    const wl_core_t *c = u->core;
+    if (c == NULL || c->nv <= 0 || c->vmap_k == NULL || c->vmap_i == NULL || c->vmap_x == NULL)
+    {
+        return;
+    }
+
+    const int    nv    = c->nv;
+    const int    gn    = (nv <= 80) ? nv : 80;
+    const size_t n2    = (size_t) gn * (size_t) gn;
+    const float *sv[3] = { c->vmap_k, c->vmap_i, c->vmap_x };
+
+    float   *resamp = (float *) malloc(sizeof(float) * n2);
+    float   *sorted = (float *) malloc(sizeof(float) * n2);
+    uint8_t *qbuf   = (uint8_t *) malloc(3u * n2);
+    if (resamp == NULL || sorted == NULL || qbuf == NULL)
+    {
+        free(resamp);
+        free(sorted);
+        free(qbuf);
+        return;
+    }
+
+    float        vrange[6] = { 0.0f, 1.0f, 0.0f, 1.0f, -1.0f, 1.0f };
+    const double scale     = (gn > 1) ? ((double) (nv - 1) / (double) (gn - 1)) : 0.0;
+
+    for (int m = 0; m < 3; m++)
+    {
+        const float *src = sv[m];
+        for (int oy = 0; oy < gn; oy++)
+        {
+            double sy = (double) oy * scale;
+            int    y0 = (int) sy;
+            int    y1 = (y0 + 1 < nv) ? (y0 + 1) : (nv - 1);
+            double fy = sy - (double) y0;
+            for (int ox = 0; ox < gn; ox++)
+            {
+                double sx  = (double) ox * scale;
+                int    x0  = (int) sx;
+                int    x1  = (x0 + 1 < nv) ? (x0 + 1) : (nv - 1);
+                double fx  = sx - (double) x0;
+                double v00 = (double) src[(size_t) y0 * (size_t) nv + (size_t) x0];
+                double v10 = (double) src[(size_t) y0 * (size_t) nv + (size_t) x1];
+                double v01 = (double) src[(size_t) y1 * (size_t) nv + (size_t) x0];
+                double v11 = (double) src[(size_t) y1 * (size_t) nv + (size_t) x1];
+                double v   = (1.0 - fy) * ((1.0 - fx) * v00 + fx * v10) +
+                             fy * ((1.0 - fx) * v01 + fx * v11);
+                if (!isfinite(v))
+                {
+                    v = 0.0;
+                }
+                size_t idx  = (size_t) oy * (size_t) gn + (size_t) ox;
+                resamp[idx] = (float) v;
+                sorted[idx] = (m == 2) ? fabsf((float) v) : (float) v;
+            }
+        }
+
+        qsort(sorted, n2, sizeof(float), wlu_cmp_f32);
+        float vlo = 0.0f;
+        float vhi = 1e-9f;
+        if (m == 2)
+        {
+            float lim = sorted[(size_t) (0.996 * (double) (n2 - 1u))];
+            if (!isfinite(lim) || lim < 1e-9f)
+            {
+                lim = 1e-9f;
+            }
+            vlo = -lim;
+            vhi = lim;
+        }
+        else
+        {
+            float p10  = sorted[(size_t) (0.10 * (double) (n2 - 1u))];
+            float p997 = sorted[(size_t) (0.997 * (double) (n2 - 1u))];
+            vlo        = (isfinite(p10) && p10 > 0.0f) ? p10 : 0.0f;
+            vhi        = (isfinite(p997) && p997 > 1e-9f) ? p997 : 1e-9f;
+            if (vlo >= 0.8f * vhi)
+            {
+                vlo = 0.0f;
+            }
+        }
+        vrange[2 * m]     = vlo;
+        vrange[2 * m + 1] = vhi;
+
+        const double inv_span = 1.0 / (double) (vhi - vlo);
+        uint8_t     *dst      = qbuf + (size_t) m * n2;
+        for (size_t i = 0; i < n2; i++)
+        {
+            double norm = ((double) resamp[i] - (double) vlo) * inv_span;
+            if (!isfinite(norm) || norm <= 0.0)
+            {
+                dst[i] = 0u;
+            }
+            else if (norm >= 1.0)
+            {
+                dst[i] = 255u;
+            }
+            else
+            {
+                dst[i] = (uint8_t) llround(norm * 255.0);
+            }
+        }
+    }
+
+    const char *mode = u->vmap_hist_hdr_done ? "ab" : "wb";
+    FILE       *f    = fopen(p_vmap_hist, mode);
+    if (f != NULL)
+    {
+        if (!u->vmap_hist_hdr_done)
+        {
+            uint8_t  fh[32];
+            uint32_t ver   = 1u;
+            uint32_t gnu   = (uint32_t) gn;
+            uint32_t nmaps = 3u;
+            uint32_t flags = 1u; /* bit 0: vmapx symmetric around 0 */
+            float    vmax  = (float) ((nv / 2) * c->cfg.dv);
+            float    dvo   = (float) c->cfg.dv;
+            memcpy(fh + 0, "WLVHIST1", 8);
+            memcpy(fh + 8, &ver, 4);
+            memcpy(fh + 12, &gnu, 4);
+            memcpy(fh + 16, &nmaps, 4);
+            memcpy(fh + 20, &flags, 4);
+            memcpy(fh + 24, &vmax, 4);
+            memcpy(fh + 28, &dvo, 4);
+            if (fwrite(fh, 1, sizeof(fh), f) == sizeof(fh))
+            {
+                u->vmap_hist_hdr_done = 1;
+            }
+        }
+        if (u->vmap_hist_hdr_done)
+        {
+            uint8_t rec[48];
+            int64_t uid   = u->update_seq;
+            float   tints = (float) c->tint_s;
+            int32_t ks    = (int32_t) c->ksign_used;
+            memcpy(rec + 0, &uid, 8);
+            memcpy(rec + 8, &wfs_cnt0, 8);
+            memcpy(rec + 16, &tints, 4);
+            memcpy(rec + 20, &ks, 4);
+            memcpy(rec + 24, vrange, 24);
+            (void) fwrite(rec, 1, sizeof(rec), f);
+            (void) fwrite(qbuf, 1, 3u * n2, f);
+        }
+        fclose(f);
+    }
+
+    free(resamp);
+    free(sorted);
+    free(qbuf);
+}
+
 /** @brief Run the analysis and publish maps, table, FPS outputs and report. */
-static void wlu_analyze(wlu_t *u, PROCESSINFO *pinfo)
+static void wlu_analyze(wlu_t *u, PROCESSINFO *pinfo, uint64_t wfs_cnt0, int64_t nframes_cum)
 {
     wl_core_t *c  = u->core;
     int        nk = wl_analyze(c);
@@ -1391,17 +1630,21 @@ static void wlu_analyze(wlu_t *u, PROCESSINFO *pinfo)
         }
         wlu_post(pinfo, &u->o_lay, NULL);
     }
-    o_nlayers = nk;
-    o_nblocks = c->nblk_total;
-    o_tint    = c->tint_s;
-    o_ksign   = c->ksign_used;
-    o_zvalid  = u->kmode;
+    u->update_seq++;
+    o_nupdates = u->update_seq;
+    o_nlayers  = nk;
+    o_nblocks  = c->nblk_total;
+    o_tint     = c->tint_s;
+    o_ksign    = c->ksign_used;
+    o_zvalid   = u->kmode;
     for (int l = 0; l < WLU_NLAYOUT; l++)
     {
         o_speed[l] = (l < nk) ? c->layers[l].speed : 0.0;
         o_dir[l]   = (l < nk) ? c->layers[l].dir : 0.0;
         o_z[l]     = (l < nk && isfinite(c->layers[l].z)) ? c->layers[l].z : 0.0;
     }
+    wlu_history_append(u, wfs_cnt0, nframes_cum);
+    wlu_vmap_hist_append(u, wfs_cnt0);
     wlu_report(u, stdout);
     if (p_report[0] != '\0')
     {
@@ -1439,16 +1682,18 @@ static void *wlu_worker(void *arg)
             pthread_cond_wait(&u->cv, &u->mx);
             continue;
         }
-        int ana    = u->th_ana;
-        u->th_job  = 0;
-        u->th_busy = 1;
+        int      ana         = u->th_ana;
+        uint64_t wfs_cnt0    = u->th_wfs_cnt0;
+        int64_t  nframes_cum = u->th_nframes_cum;
+        u->th_job            = 0;
+        u->th_busy           = 1;
         pthread_mutex_unlock(&u->mx);
 
         wl_block_process(u->core);
         if (ana)
         {
             /* streams are posted without the processinfo of the frame loop */
-            wlu_analyze(u, NULL);
+            wlu_analyze(u, NULL, wfs_cnt0, nframes_cum);
         }
 
         pthread_mutex_lock(&u->mx);
@@ -1494,7 +1739,7 @@ static void wlu_worker_wait(wlu_t *u)
  * Return: 1 when the block was taken, 0 when it was dropped because the worker is still on the
  * previous one (the frame loop does not wait).
  */
-static int wlu_worker_submit(wlu_t *u, int analyze)
+static int wlu_worker_submit(wlu_t *u, int analyze, uint64_t wfs_cnt0, int64_t nframes_cum)
 {
     int taken = 0;
 
@@ -1502,9 +1747,11 @@ static int wlu_worker_submit(wlu_t *u, int analyze)
     if (!u->th_job && !u->th_busy)
     {
         wl_block_take(u->core, 1);
-        u->th_job = 1;
-        u->th_ana = analyze;
-        taken     = 1;
+        u->th_job         = 1;
+        u->th_ana         = analyze;
+        u->th_wfs_cnt0    = wfs_cnt0;
+        u->th_nframes_cum = nframes_cum;
+        taken             = 1;
         pthread_cond_broadcast(&u->cv);
     }
     else
@@ -1777,9 +2024,10 @@ static errno_t windlayers_compute(const MILK_RUNNABLE *self)
         wlu_free(&u);
         return RETURN_FAILURE;
     }
-    o_nframes = 0;
-    o_ngaps   = 0;
-    o_nlayers = 0;
+    o_nframes  = 0;
+    o_nupdates = 0;
+    o_ngaps    = 0;
+    o_nlayers  = 0;
 
     errno_t ret      = RETURN_SUCCESS;
     long    nsub     = 0; /* blocks handed to the worker */
@@ -1859,7 +2107,7 @@ static errno_t windlayers_compute(const MILK_RUNNABLE *self)
             }
             if (ret == RETURN_SUCCESS)
             {
-                wlu_analyze(&u, processinfo);
+                wlu_analyze(&u, processinfo, (uint64_t) nz, o_nframes);
             }
             processloopOK = 0;
         }
@@ -2025,7 +2273,7 @@ static errno_t windlayers_compute(const MILK_RUNNABLE *self)
                             /* hand the block to the worker; analyse every .tupdate seconds */
                             double hop = 0.5 * u.core->nt * u.dtbin;
                             int    ana = ((nsub + 1 - u.blocks_at_analysis) * hop >= p_tupdate);
-                            if (wlu_worker_submit(&u, ana))
+                            if (wlu_worker_submit(&u, ana, (uint64_t) cnt, o_nframes))
                             {
                                 nsub++;
                                 if (ana)
