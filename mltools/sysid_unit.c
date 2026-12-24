@@ -50,7 +50,7 @@ static int64_t p_max_modes_b                              = 0;
 static int64_t p_max_modes_d                              = 0;
 static int64_t p_whiten_order                             = 4;
 static double  p_whiten_ridge                             = 0.02;
-static int     p_whiten_normch                            = 1;
+static int64_t p_whiten_normch                            = 1;
 static double  p_train_frac                               = 0.70;
 static double  p_reg_a                                    = -1.0;
 static double  p_reg_d                                    = -1.0;
@@ -1255,7 +1255,7 @@ static errno_t sysid_run(void)
 
     /* 2. Fit scalar causal AR(p) whitening filter W(z) on A_tr and apply identically to A,B,D. */
     double taps[SYSID_MAX_AR_ORDER + 1];
-    fit_pooled_ar_taps(Ac_tr, n_tr, dA, w_ord, p_whiten_ridge, p_whiten_normch, taps);
+    fit_pooled_ar_taps(Ac_tr, n_tr, dA, w_ord, p_whiten_ridge, (int) p_whiten_normch, taps);
     apply_fir_valid(Ac_tr, n_tr, dA, taps, w_ord, Aw_tr);
     apply_fir_valid(Bc_tr, n_tr, dB, taps, w_ord, Bw_tr);
     apply_fir_valid(Dc_tr, n_tr, dD, taps, w_ord, Dw_tr);

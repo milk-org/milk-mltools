@@ -32,7 +32,7 @@ static char    p_tsrc[FUNCTION_PARAMETER_STRMAXLEN]  = "auto";
 static char    p_mask[FUNCTION_PARAMETER_STRMAXLEN]  = "";
 static char    p_roi[FUNCTION_PARAMETER_STRMAXLEN]   = "";
 static int64_t p_bin                                 = 1;
-static int     p_packed                              = 1;
+static int64_t p_packed                              = 1;
 static int64_t p_nthreads                            = 0;
 
 static int64_t o_nframes = 0;

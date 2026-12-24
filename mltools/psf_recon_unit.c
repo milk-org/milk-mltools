@@ -60,7 +60,7 @@ static double  p_opd_scale                               = 2.0;
 static double  p_ogain_scalar                            = 1.0;
 static double  p_seeing_arcsec                           = 0.60;
 static double  p_kappa_fit                               = 0.30;
-static int     p_denoise                                 = 0;
+static int64_t p_denoise                                 = 0;
 static int64_t p_maxframes                               = 0;
 static int64_t p_decim                                   = 1;
 
