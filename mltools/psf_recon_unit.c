@@ -41,6 +41,8 @@ static char    p_modes_dm[FUNCTION_PARAMETER_STRMAXLEN]  = "";
 static char    p_pup[FUNCTION_PARAMETER_STRMAXLEN]       = "";
 static char    p_ncpa[FUNCTION_PARAMETER_STRMAXLEN]      = "";
 static char    p_ogain[FUNCTION_PARAMETER_STRMAXLEN]     = "";
+static char    p_recgain[FUNCTION_PARAMETER_STRMAXLEN]   = "";
+static char    p_recvar[FUNCTION_PARAMETER_STRMAXLEN]    = "";
 static char    p_ref_psf[FUNCTION_PARAMETER_STRMAXLEN]   = "";
 static char    p_outdir[FUNCTION_PARAMETER_STRMAXLEN]    = ".";
 static char    p_outreport[FUNCTION_PARAMETER_STRMAXLEN] = "";
@@ -89,6 +91,10 @@ static double  o_fitting_rms_nm = 0.0;
       "Optional 2D static NCPA OPD [um] FITS/image")                                             \
     X(".ogain", p_ogain, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                                 \
       "Optional per-mode optical gain vector [M,1]")                                             \
+    X(".recgain", p_recgain, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                             \
+      "Optional reconstructor modal gain vector/cube aolN_wfsRecGain [M,1] or [M,N]")            \
+    X(".recvar", p_recvar, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                               \
+      "Optional analytical WFS noise variance vector/cube aolN_wfsRecVar [M,1] or [M,N]")        \
     X(".ref_psf", p_ref_psf, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT,                             \
       "Optional measured long-exposure PSF for validation")                                      \
     X(".outdir", p_outdir, FPTYPE_DIRNAME, 1, FPFLAG_DEFAULT_INPUT,                              \
@@ -490,14 +496,17 @@ static errno_t psfrecon_run(void)
         mode_opd_var[m] /= (double) n_act;
     }
 
-    /* 5. Optical gain & temporal WFS noise Wiener shrinkage */
-    float *ogain = (float *) malloc(nmodes * sizeof(float));
-    float *w_shr = (float *) malloc(nmodes * sizeof(float));
-    double def_og = (p_ogain_scalar > 0.05) ? p_ogain_scalar : 1.0;
+    /* 5. Optical gain, reconstructor transfer, & WFS noise Wiener shrinkage */
+    float  *ogain   = (float *) malloc(nmodes * sizeof(float));
+    float  *recgain = (float *) malloc(nmodes * sizeof(float));
+    double *recvar  = (double *) calloc(nmodes, sizeof(double));
+    float  *w_shr   = (float *) malloc(nmodes * sizeof(float));
+    double  def_og  = (p_ogain_scalar > 0.05) ? p_ogain_scalar : 1.0;
     for (uint32_t m = 0; m < nmodes; m++)
     {
-        ogain[m] = (float) def_og;
-        w_shr[m] = 1.0f;
+        ogain[m]   = (float) def_og;
+        recgain[m] = 1.0f;
+        w_shr[m]   = 1.0f;
     }
     if (p_ogain[0] != '\0')
     {
@@ -516,11 +525,93 @@ static errno_t psfrecon_run(void)
             free(otmp);
         }
     }
+    if (p_recgain[0] != '\0')
+    {
+        float   *rtmp = NULL;
+        uint32_t rx = 0, ry = 0, rz = 0;
+        if (mlt_load_array_f32(p_recgain, NULL, &rtmp, &rx, &ry, &rz) == RETURN_SUCCESS)
+        {
+            uint32_t nf = (rz > 1u && ry == 1u) ? rz : ((ry > 1u && rx >= nmodes) ? ry : 1u);
+            uint32_t nm = (rx < nmodes) ? rx : nmodes;
+            if (nf <= 1u)
+            {
+                uint32_t n = (rx * ry * rz < nmodes) ? (rx * ry * rz) : nmodes;
+                for (uint32_t m = 0; m < n; m++)
+                {
+                    if (isfinite(rtmp[m]) && rtmp[m] >= 0.25f && rtmp[m] <= 4.0f)
+                    {
+                        recgain[m] = rtmp[m];
+                    }
+                }
+            }
+            else
+            {
+                for (uint32_t m = 0; m < nm; m++)
+                {
+                    double acc = 0.0;
+                    for (uint32_t t = 0; t < nf; t++)
+                    {
+                        acc += (double) rtmp[(size_t) t * rx + m];
+                    }
+                    double g = acc / (double) nf;
+                    if (isfinite(g) && g >= 0.25 && g <= 4.0)
+                    {
+                        recgain[m] = (float) g;
+                    }
+                }
+            }
+            free(rtmp);
+        }
+    }
+
+    int has_recvar = 0;
+    if (p_recvar[0] != '\0')
+    {
+        float   *vtmp = NULL;
+        uint32_t vx = 0, vy = 0, vz = 0;
+        if (mlt_load_array_f32(p_recvar, NULL, &vtmp, &vx, &vy, &vz) == RETURN_SUCCESS)
+        {
+            uint32_t nf  = (vz > 1u && vy == 1u) ? vz : ((vy > 1u && vx >= nmodes) ? vy : 1u);
+            uint32_t nm  = (vx < nmodes) ? vx : nmodes;
+            double   maxv = 0.0;
+            if (nf <= 1u)
+            {
+                uint32_t n = (vx * vy * vz < nmodes) ? (vx * vy * vz) : nmodes;
+                for (uint32_t m = 0; m < n; m++)
+                {
+                    if (isfinite(vtmp[m]) && vtmp[m] > 0.0f)
+                    {
+                        recvar[m] = (double) vtmp[m];
+                        if (recvar[m] > maxv) maxv = recvar[m];
+                    }
+                }
+            }
+            else
+            {
+                for (uint32_t m = 0; m < nm; m++)
+                {
+                    double acc = 0.0;
+                    for (uint32_t t = 0; t < nf; t++)
+                    {
+                        double vv = (double) vtmp[(size_t) t * vx + m];
+                        if (isfinite(vv) && vv > 0.0) acc += vv;
+                    }
+                    recvar[m] = acc / (double) nf;
+                    if (recvar[m] > maxv) maxv = recvar[m];
+                }
+            }
+            if (maxv > 1.0e-18)
+            {
+                has_recvar = 1;
+            }
+            free(vtmp);
+        }
+    }
 
     double noise_opd_var_um2 = 0.0;
     for (uint32_t m = 0; m < nmodes; m++)
     {
-        double inv_og = 1.0 / (double) ogain[m];
+        double inv_og = 1.0 / ((double) ogain[m] * (double) recgain[m]);
         double mean_m = 0.0;
         for (uint32_t t = 0; t < nt_raw; t++)
         {
@@ -534,7 +625,7 @@ static errno_t psfrecon_run(void)
         {
             double v = (double) mval_raw[(size_t) t * mx + m] - mean_m;
             var_m += v * v;
-            if (t >= 4u)
+            if (!has_recvar && t >= 4u)
             {
                 double dd = (double) mval_raw[(size_t) t * mx + m] -
                             4.0 * (double) mval_raw[(size_t) (t - 1u) * mx + m] +
@@ -545,20 +636,26 @@ static errno_t psfrecon_run(void)
             }
         }
         var_m /= (double) nt_raw;
-        double nvar = (nt_raw > 6u) ? (d4_m / (70.0 * (double) (nt_raw - 4u))) : 0.0;
+        double nvar = has_recvar
+                          ? recvar[m]
+                          : ((nt_raw > 6u) ? (d4_m / (70.0 * (double) (nt_raw - 4u))) : 0.0);
         if (nvar > var_m)
         {
             nvar = var_m;
         }
         noise_opd_var_um2 += (nvar * inv_og * inv_og) * mode_opd_var[m];
 
-        if (p_denoise && var_m > 1.0e-24)
+        /* Shrink photon+RON noise variance using analytical recvar (always safe on EOF-whitened
+         * residuals) or empirical d4/70 when .denoise=ON and .recvar was not provided. */
+        int do_shrink = (p_denoise != 0) && (has_recvar || p_recvar[0] == '\0');
+        if (do_shrink && var_m > 1.0e-24)
         {
             double sig_frac = (var_m - nvar) / var_m;
             w_shr[m]        = (sig_frac > 0.0) ? (float) sqrt(sig_frac) : 0.0f;
         }
     }
     free(mode_opd_var);
+    free(recvar);
 
     /* Select decimated frame subset [nmodes x nt_used] */
     uint32_t decim = (p_decim >= 1) ? (uint32_t) p_decim : 1u;
@@ -574,12 +671,13 @@ static errno_t psfrecon_run(void)
         uint32_t t = k * decim;
         for (uint32_t m = 0; m < nmodes; m++)
         {
-            float scale = w_shr[m] / ogain[m];
+            float scale = w_shr[m] / (ogain[m] * recgain[m]);
             r_mat[(size_t) m * nt_used + k] = scale * mval_raw[(size_t) t * mx + m];
         }
     }
     free(mval_raw);
     free(ogain);
+    free(recgain);
     free(w_shr);
 
     /* 6. Polychromatic channel setup & diffraction-limited reference PSF */
@@ -1040,6 +1138,7 @@ static errno_t psfrecon_run(void)
             fprintf(fp, "corr_2d=%.6f\n", o_corr_2d);
             fprintf(fp, "inband_rms_nm=%.3f\n", o_inband_rms_nm);
             fprintf(fp, "noise_rms_nm=%.3f\n", o_noise_rms_nm);
+            fprintf(fp, "noise_src=%s\n", has_recvar ? "analytical_recvar" : "temporal_d4");
             fprintf(fp, "fitting_rms_nm=%.3f\n", o_fitting_rms_nm);
             fclose(fp);
         }

@@ -1604,12 +1604,15 @@ mlt.psfr() {
           'ogain:str=:optional per-mode optical gain FITS' \
           'ref_psf:str=:optional measured reference PSF FITS' \
           'decim:int=1:temporal decimation stride (>=1)' \
-          'maxframes:int=0:max frames after decimation (0=all)' -- "$@"
+          'maxframes:int=0:max frames after decimation (0=all)' \
+          'recvar:str=:optional analytical WFS noise variance FITS (aolN_wfsRecVar)' \
+          'recgain:str=:optional reconstructor modal gain FITS (aolN_wfsRecGain)' \
+          'denoise:int=0:enable WFS noise variance shrinkage (1=ON)' -- "$@"
 
     mkdir -p "${outdir}" || return 1
     local -a __links=()
     local __s_out __s_rep __s_modes __m_in
-    local __s_pup="" __s_ncpa="" __s_og="" __s_ref=""
+    local __s_pup="" __s_ncpa="" __s_og="" __s_ref="" __s_rv="" __s_rg=""
 
     __mlt_short_path __s_out "${outdir}" __links || { __mlt_cleanup __links; return 1; }
     __mlt_short_outpath __s_rep "${outdir}/psfrecon_summary.txt" __links || {
@@ -1632,6 +1635,8 @@ mlt.psfr() {
     [[ -n "${ncpa}" && -f "${ncpa}" ]] && __mlt_short_path __s_ncpa "${ncpa}" __links
     [[ -n "${ogain}" && -f "${ogain}" ]] && __mlt_short_path __s_og "${ogain}" __links
     [[ -n "${ref_psf}" && -f "${ref_psf}" ]] && __mlt_short_path __s_ref "${ref_psf}" __links
+    [[ -n "${recvar}" && -f "${recvar}" ]] && __mlt_short_path __s_rv "${recvar}" __links
+    [[ -n "${recgain}" && -f "${recgain}" ]] && __mlt_short_path __s_rg "${recgain}" __links
 
     local -a __cmd=(
         mlt.psfrecon
@@ -1660,6 +1665,9 @@ mlt.psfr() {
     [[ -n "${__s_ncpa}" ]] && __cmd+=(".ncpa=${__s_ncpa}")
     [[ -n "${__s_og}" ]] && __cmd+=(".ogain=${__s_og}")
     [[ -n "${__s_ref}" ]] && __cmd+=(".ref_psf=${__s_ref}")
+    [[ -n "${__s_rv}" ]] && __cmd+=(".recvar=${__s_rv}")
+    [[ -n "${__s_rg}" ]] && __cmd+=(".recgain=${__s_rg}")
+    (( denoise )) && __cmd+=(".denoise=ON")
 
     "${__cmd[@]}"
     local __rc=$?
@@ -1773,6 +1781,15 @@ mlt.aotlm() {
         } >> "${__rep}"
 
         local __og_file="${__out}/aoopt_stg2/ogain_est.fits"
+        local __rv_file="${TLM_PARENT_OUT}/aol2_wfsRecVar.fits"
+        local __rg_file="${TLM_PARENT_OUT}/aol2_wfsRecGain.fits"
+        local __dn_flag=0
+        if [[ -f "${__rv_file}" ]]; then
+            __dn_flag=1
+        else
+            __rv_file=""
+        fi
+        [[ ! -f "${__rg_file}" ]] && __rg_file=""
         local __bspec
         for __bspec in "vis:0.75:0.15:2.20:Visible (0.75 um)" \
                        "nir:1.65:0.18:2.50:Near-IR H (1.65 um)"; do
@@ -1792,7 +1809,7 @@ mlt.aotlm() {
                     "${__lam}" "${__bw}" 3 "${__ps}" "${TLM_NWF}" 256 "${TLM_TEL_DIAM}" \
                     "${TLM_PUP_DIAM}" "${TLM_COBS}" "${TLM_DM2_DIAM}" "${TLM_DM2_COUPL}" 2.0 \
                     "${TLM_SEEING}" "${TLM_PUP_FITS}" "" "${__og_arg}" "${__ref}" \
-                    "${decim_psf}" 0; then
+                    "${decim_psf}" 0 "${__rv_file}" "${__rg_file}" "${__dn_flag}"; then
                     local -A __pk=()
                     __mlt_read_kv "${__po}/psfrecon_summary.txt" __pk
                     printf '| %s | %s | `%s` | %s | %s | %s | %s | %s | %s | %s |\n' \
