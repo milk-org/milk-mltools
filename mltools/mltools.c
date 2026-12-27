@@ -19,6 +19,7 @@ MILK_RUNNABLE_WEAK_DECL(runnable_mlt_tlmsave);
 MILK_RUNNABLE_WEAK_DECL(runnable_mlt_aoopt);
 MILK_RUNNABLE_WEAK_DECL(runnable_mlt_psfrecon);
 MILK_RUNNABLE_WEAK_DECL(runnable_mlt_sysid);
+MILK_RUNNABLE_WEAK_DECL(runnable_mlt_pfvalid);
 
 static const MILK_RUNNABLE *const runnables[] = {
     &runnable_mlt_tlmindex,
@@ -29,6 +30,7 @@ static const MILK_RUNNABLE *const runnables[] = {
     &runnable_mlt_psfrecon,
     &runnable_mlt_sysid,
     &runnable_mlt_windlayers,
+    &runnable_mlt_pfvalid,
 };
 
 MILK_MODULE_RUNNABLES(milkmltools, NULL, runnables);

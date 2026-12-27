@@ -531,17 +531,18 @@ static int wl_pyr_coherent_setup(wl_core_t *c, double **tf_out, int *nf_out)
     {
         return 0;
     }
-    const size_t nff   = (size_t) nf * nf;
-    const size_t np    = (size_t) n * n;
-    const int    off   = (nf - n) / 2;
-    const int    sh    = n / 2;
-    const double sep   = (double) n / (double) nf;
-    const double alpha = WL_PI * sep;
-    const double pixld = (double) nf / dpix;
-    const int    nlam  = 3;
-    const double lrel[3] = { 0.9, 1.0, 1.1 };
-    const int    npts  = 16;
-    const int    nmks  = nlam * npts;
+    const size_t nff     = (size_t) nf * nf;
+    const size_t np      = (size_t) n * n;
+    const int    off     = (nf - n) / 2;
+    const int    sh      = n / 2;
+    /* Exact integer shift +-sh matches qx/qy = off +- sh even when n is odd */
+    const double sep     = (double) (2 * sh) / (double) nf;
+    const double alpha   = WL_PI * sep;
+    const double pixld   = (double) nf / dpix;
+    const int    nlam    = (g->modrad > 1e-6) ? 3 : 1;
+    const double lrel[3] = { 1.0, 0.9, 1.1 };
+    const int    npts    = (g->modrad > 1e-6) ? 16 : 1;
+    const int    nmks    = nlam * npts;
     float       *mkr   = (float *) malloc(sizeof(float) * (size_t) nmks * nff);
     float       *mki   = (float *) malloc(sizeof(float) * (size_t) nmks * nff);
     float       *f0r   = (float *) calloc(nff, sizeof(float));

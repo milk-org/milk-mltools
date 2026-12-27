@@ -1032,12 +1032,73 @@ static int wlu_make_core(wlu_t *u)
     {
         return -1;
     }
-    for (size_t i = 0; i < np; i++)
+    double dpix_known = (p_diampix > 0.0)
+                            ? p_diampix
+                            : ((u->auto_diampix > 4.0) ? u->auto_diampix : 0.0);
+    int    clip_disk  = (p_wfsmode == 0 && dpix_known > 4.0);
+    double cx_d       = 0.5 * (double) (n - 1);
+    double cy_d       = 0.5 * (double) (n - 1);
+    double r_disk     = 0.5 * dpix_known;
+    double r_disk2    = r_disk * r_disk;
+    double ref        = 0.0;
+
+    if (clip_disk)
     {
-        tmp[i] = (float) u->mean_i[i];
+        /* PyWFS mode with known pupil diameter: measure brightness inside the clear interior
+         * annulus [0.45 R, 0.88 R] so unmodulated inter-pupil diffraction (r > R) and bright
+         * outer diffraction rims (r > 0.9 R) cannot inflate ref or punch holes in the pupil. */
+        double r_lo2 = (0.45 * r_disk) * (0.45 * r_disk);
+        double r_hi2 = (0.88 * r_disk) * (0.88 * r_disk);
+        size_t nring = 0;
+        for (int y = 0; y < n; y++)
+        {
+            double dy = (double) y - cy_d;
+            for (int x = 0; x < n; x++)
+            {
+                double dx0 = (double) x - cx_d;
+                double r2  = dx0 * dx0 + dy * dy;
+                if (r2 >= r_lo2 && r2 <= r_hi2)
+                {
+                    tmp[nring++] = (float) u->mean_i[(size_t) y * n + x];
+                }
+            }
+        }
+        if (nring >= 16)
+        {
+            qsort(tmp, nring, sizeof(float), wlu_cmp_float);
+            ref = tmp[nring / 2];
+        }
+        else
+        {
+            size_t nin = 0;
+            for (int y = 0; y < n; y++)
+            {
+                double dy = (double) y - cy_d;
+                for (int x = 0; x < n; x++)
+                {
+                    double dx0 = (double) x - cx_d;
+                    if (dx0 * dx0 + dy * dy <= r_disk2)
+                    {
+                        tmp[nin++] = (float) u->mean_i[(size_t) y * n + x];
+                    }
+                }
+            }
+            if (nin > 0)
+            {
+                qsort(tmp, nin, sizeof(float), wlu_cmp_float);
+                ref = tmp[(size_t) (0.9 * (double) (nin - 1))];
+            }
+        }
     }
-    qsort(tmp, np, sizeof(float), wlu_cmp_float);
-    double ref = tmp[(size_t) (0.9 * (np - 1))];
+    else
+    {
+        for (size_t i = 0; i < np; i++)
+        {
+            tmp[i] = (float) u->mean_i[i];
+        }
+        qsort(tmp, np, sizeof(float), wlu_cmp_float);
+        ref = tmp[(size_t) (0.9 * (np - 1))];
+    }
     free(tmp);
     if (!(ref > 0.0))
     {
@@ -1047,9 +1108,15 @@ static int wlu_make_core(wlu_t *u)
     int npix = 0, xlo = n, xhi = -1, ylo = n, yhi = -1;
     for (int y = 0; y < n; y++)
     {
+        double dy = (double) y - cy_d;
         for (int x = 0; x < n; x++)
         {
-            int in = (u->mean_i[(size_t) y * n + x] > p_maskthr * ref);
+            double dx0 = (double) x - cx_d;
+            int    in  = (u->mean_i[(size_t) y * n + x] > p_maskthr * ref);
+            if (in && clip_disk && (dx0 * dx0 + dy * dy > r_disk2))
+            {
+                in = 0;
+            }
             u->mask_i[(size_t) y * n + x] = in ? 1.0f : 0.0f;
             if (in)
             {
@@ -1066,10 +1133,7 @@ static int wlu_make_core(wlu_t *u)
         printf("[windlayers] ERROR: pupil mask has only %d pixels\n", npix);
         return -1;
     }
-    double dpix = (p_diampix > 0.0)
-                      ? p_diampix
-                      : ((u->auto_diampix > 4.0) ? u->auto_diampix
-                                                 : fmax(xhi - xlo + 1, yhi - ylo + 1));
+    double dpix = (dpix_known > 4.0) ? dpix_known : fmax(xhi - xlo + 1, yhi - ylo + 1);
     u->dx       = p_diam / dpix;
     o_dx        = u->dx;
     o_diampix   = dpix;

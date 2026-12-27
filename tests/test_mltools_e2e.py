@@ -5,6 +5,7 @@
 """End-to-end accuracy and integration tests for milk-mltools."""
 
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -1260,5 +1261,78 @@ milk-fpsexec-iofits-saveFITS --no-procinfo -n svp0 exec wpl0_layers "!wpl0_layer
     tbl0 = fits.getdata(tmp_path / "wpl0_layers.fits").astype(np.float64)
     valid0 = tbl0[tbl0[:, 15] >= 0.5]
     assert np.max(valid0[:, 10]) < 0.35 * zb, f"expected uncalibrated z << {zb}, got {valid0[:, 10]}"
+
+
+def test_mlt_windlayers_unmod_interpupil_mask(milk_env, tmp_path):
+    """Unmodulated (modrad=0) bright inter-pupil cross & outer rim must not corrupt mask_i."""
+    rng = np.random.default_rng(91)
+    nfr, n, fw = 1200, 32, 64
+    r_pup = 14.5
+    yy, xx = np.mgrid[0:n, 0:n]
+    rr = np.hypot(xx - 0.5 * (n - 1), yy - 0.5 * (n - 1))
+    pup = ((rr <= r_pup) & (rr >= 0.30 * r_pup)).astype(np.float64)
+    # Simulate an unmodulated PyWFS mean profile: bright outer rim (2.5x) + bright
+    # inter-pupil corners (r > r_pup, 2.0x brighter than pupil interior!)
+    mean_prof = np.where(pup > 0, 1.0, 0.15)
+    mean_prof = np.where((rr > 0.88 * r_pup) & (rr <= r_pup), 2.5, mean_prof)
+    mean_prof = np.where(rr > r_pup, 2.0, mean_prof)
+
+    # Single moving synthetic layer inside the pupil
+    nf = 128
+    dxf = 0.0625
+    frate = 200.0
+    za = 10000.0
+    k1 = np.fft.fftfreq(nf) * nf
+    kx, ky = np.meshgrid(k1, k1)
+    flt = np.exp(-(kx**2 + ky**2) / (2.0 * 10.0**2))
+    sa = np.fft.ifft2(np.fft.fft2(rng.normal(size=(nf, nf))) * flt).real
+    sa *= 1e-7 / np.std(sa)
+    la = (
+        np.roll(sa, 1, 1) + np.roll(sa, -1, 1) + np.roll(sa, 1, 0) + np.roll(sa, -1, 0) - 4.0 * sa
+    ) / (dxf * dxf)
+
+    wfs = np.empty((nfr, fw, fw), dtype=np.float32)
+    pha = np.empty((nfr, n, n), dtype=np.float32)
+    for k in range(nfr):
+        ra = np.roll(sa, k, axis=1)[: 4 * n, : 4 * n]
+        qa = np.roll(la, k, axis=1)[: 4 * n, : 4 * n]
+        q_b = qa.reshape(n, 4, n, 4).mean(axis=(1, 3))
+        opd = ra.reshape(n, 4, n, 4).mean(axis=(1, 3)) * 1e6
+        # Intensity inside pupil carries scintillation; outside r > r_pup is static cross
+        im_q = 0.25 * mean_prof * (1.0 - np.where(pup > 0, za * q_b, 0.0))
+        wfs[k, :n, :n] = im_q
+        wfs[k, :n, n:] = im_q
+        wfs[k, n:, :n] = im_q
+        wfs[k, n:, n:] = im_q
+        pha[k] = opd.astype(np.float32)
+
+    fits.writeto(tmp_path / "um_wfs.fits", wfs, overwrite=True)
+    fits.writeto(tmp_path / "um_pha.fits", pha, overwrite=True)
+    proc_dir = tmp_path / "proc_unmod"
+    proc_dir.mkdir(exist_ok=True)
+    env = milk_env | {"MILK_PROC_DIR": str(proc_dir)}
+    script = f"""
+set -euo pipefail
+cd "{tmp_path}"
+milk-FITS2shm --no-procinfo -n ldw exec um_wfs.fits @S:wum_w >/dev/null
+milk-FITS2shm --no-procinfo -n ldp exec um_pha.fits @S:wum_p >/dev/null
+milk-fpsexec-mlt-windlayers --no-procinfo -n wum exec \\
+    .wfs=wum_w .pha=wum_p .outname=wum .wfsmode=0 .autocal_pup=OFF .bg=0.0 \\
+    .diampix={2.0 * r_pup:.2f} .frate={frate} .diam=7.25 .phaunit=1e-6 .phasign=1 \\
+    .modrad=0.0 .vmax=25 .fresnel=OFF
+"""
+    res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=90)
+    assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
+    # Clean disk-clipped mask must match pupil area (~600 px), NOT include >300 outside corners
+    m_npix = re.search(r"(\d+) pupil pixels", res.stdout)
+    assert m_npix, res.stdout
+    npix = int(m_npix.group(1))
+    assert abs(npix - int(pup.sum())) <= 12, f"npix={npix} vs true pup={int(pup.sum())}\n{res.stdout}"
+    # Coherent model flux_flat at modrad=0 must be < 0.72 (buggy corner-flooded mask gave ~0.93)
+    m_fl = re.search(r"model ([\d.]+)\.\.([\d.]+)", res.stdout)
+    assert m_fl, res.stdout
+    flux_flat = float(m_fl.group(1))
+    assert flux_flat < 0.72, f"flux_flat={flux_flat} too high (corrupted mask)\n{res.stdout}"
+
 
 
