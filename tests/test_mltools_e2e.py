@@ -1335,4 +1335,154 @@ milk-fpsexec-mlt-windlayers --no-procinfo -n wum exec \\
     assert flux_flat < 0.72, f"flux_flat={flux_flat} too high (corrupted mask)\n{res.stdout}"
 
 
+def test_mlt_windlayers_autolag_and_wfsmode2_amp(milk_env, tmp_path):
+    """Verify .autolag recovers both negative (lead) & positive (lag) shifts, and wfsmode=2 squares A."""
+    rng = np.random.default_rng(113)
+    nfr, nf, n = 1600, 256, 32
+    dxf = 0.0625
+    frate = 200.0
+    za, zb = 8000.0, 15000.0
+    # Layer A: fast jet along +x (+25 m/s) so a 3-frame shift rotates xarg strongly
+    # Layer B: diagonal (-12.5, +12.5) m/s
+    sfx, sfy = 2, 0
+    tfx, tfy = -1, 1
+    vax, vay = sfx * dxf * frate, sfy * dxf * frate
+    vbx, vby = tfx * dxf * frate, tfy * dxf * frate
+
+    k1 = np.fft.fftfreq(nf) * nf
+    kx, ky = np.meshgrid(k1, k1)
+    flt = np.exp(-(kx**2 + ky**2) / (2.0 * 14.0**2))
+
+    def _scr():
+        s = np.fft.ifft2(np.fft.fft2(rng.normal(size=(nf, nf))) * flt).real
+        return s * (1e-7 / np.std(s))
+
+    sa, sb = _scr(), _scr()
+    d2 = dxf * dxf
+    la = (
+        np.roll(sa, 1, 1) + np.roll(sa, -1, 1) + np.roll(sa, 1, 0) + np.roll(sa, -1, 0) - 4.0 * sa
+    ) / d2
+    lb = (
+        np.roll(sb, 1, 1) + np.roll(sb, -1, 1) + np.roll(sb, 1, 0) + np.roll(sb, -1, 0) - 4.0 * sb
+    ) / d2
+
+    yy, xx = np.mgrid[0:n, 0:n]
+    rr = np.hypot(xx - (n / 2.0 - 0.5), yy - (n / 2.0 - 0.5))
+    pup = ((rr <= 15.0) & (rr >= 4.5)).astype(np.float64)
+
+    icube = np.empty((nfr, n, n), dtype=np.float32)
+    acube = np.empty((nfr, n, n), dtype=np.float32)
+    pcube = np.empty((nfr, 2 * n, 2 * n), dtype=np.float32)
+    for k in range(nfr):
+        ra = np.roll(np.roll(sa, sfx * k, axis=1), sfy * k, axis=0)[:128, :128]
+        rb = np.roll(np.roll(sb, tfx * k, axis=1), tfy * k, axis=0)[:128, :128]
+        qa = np.roll(np.roll(la, sfx * k, axis=1), sfy * k, axis=0)[:128, :128]
+        qb = np.roll(np.roll(lb, tfx * k, axis=1), tfy * k, axis=0)[:128, :128]
+        im = pup * np.clip(
+            1.0 - za * qa.reshape(n, 4, n, 4).mean(axis=(1, 3))
+            - zb * qb.reshape(n, 4, n, 4).mean(axis=(1, 3)),
+            0.05,
+            None,
+        )
+        icube[k] = im.astype(np.float32)
+        acube[k] = np.sqrt(im).astype(np.float32)  # amplitude A = sqrt(I)
+        pcube[k] = ((ra + rb).reshape(2 * n, 2, 2 * n, 2).mean(axis=(1, 3)) * 1e6).astype(np.float32)
+
+    # Shifted OPD cubes on a shared interior slice [3 : nfr-3]
+    # lead: pha(t) = opd(t + 3) -> pha LEADS wfs by 3 frames -> klag = -3.0
+    # lag:  pha(t) = opd(t - 2) -> pha LAGS  wfs by 2 frames -> klag = +2.0
+    m0, m1 = 3, nfr - 3
+    fits.writeto(tmp_path / "al_i.fits", icube[m0:m1], overwrite=True)
+    fits.writeto(tmp_path / "al_a.fits", acube[m0:m1], overwrite=True)
+    fits.writeto(tmp_path / "al_p0.fits", pcube[m0:m1], overwrite=True)
+    fits.writeto(tmp_path / "al_pm3.fits", pcube[m0 + 3 : m1 + 3], overwrite=True)
+    fits.writeto(tmp_path / "al_pp2.fits", pcube[m0 - 2 : m1 - 2], overwrite=True)
+
+    proc_dir = tmp_path / "proc_al"
+    proc_dir.mkdir(exist_ok=True)
+    env = milk_env | {"MILK_PROC_DIR": str(proc_dir)}
+    script = f"""
+set -euo pipefail
+cd "{tmp_path}"
+milk-FITS2shm --no-procinfo -n ldi exec al_i.fits @S:wal_i >/dev/null
+milk-FITS2shm --no-procinfo -n lda exec al_a.fits @S:wal_a >/dev/null
+milk-FITS2shm --no-procinfo -n ldp0 exec al_p0.fits @S:wal_p0 >/dev/null
+milk-FITS2shm --no-procinfo -n ldpm3 exec al_pm3.fits @S:wal_pm3 >/dev/null
+milk-FITS2shm --no-procinfo -n ldpp2 exec al_pp2.fits @S:wal_pp2 >/dev/null
+
+# 1. Predictive lead (-3 frames): autolag=ON vs autolag=OFF
+milk-fpsexec-mlt-windlayers --no-procinfo -n wlm3on exec \\
+    .wfs=wal_i .pha=wal_pm3 .outname=wlm3on .wfsmode=1 .autolag=ON .bg=0.0 \\
+    .frate={frate} .diam=7.5 .diampix=30 .phaunit=1e-6 .phasign=1 .vmax=35 .fresnel=OFF \\
+    .report=rep_m3on.txt >/dev/null
+milk-fpsexec-iofits-saveFITS --no-procinfo -n svm3on exec wlm3on_layers "!m3on.fits" >/dev/null
+
+milk-fpsexec-mlt-windlayers --no-procinfo -n wlm3off exec \\
+    .wfs=wal_i .pha=wal_pm3 .outname=wlm3off .wfsmode=1 .autolag=OFF .bg=0.0 \\
+    .frate={frate} .diam=7.5 .diampix=30 .phaunit=1e-6 .phasign=1 .vmax=35 .fresnel=OFF \\
+    .report=rep_m3off.txt >/dev/null
+milk-fpsexec-iofits-saveFITS --no-procinfo -n svm3off exec wlm3off_layers "!m3off.fits" >/dev/null
+
+# 2. Integrator lag (+2 frames): autolag=ON
+milk-fpsexec-mlt-windlayers --no-procinfo -n wlp2on exec \\
+    .wfs=wal_i .pha=wal_pp2 .outname=wlp2on .wfsmode=1 .autolag=ON .bg=0.0 \\
+    .frate={frate} .diam=7.5 .diampix=30 .phaunit=1e-6 .phasign=1 .vmax=35 .fresnel=OFF \\
+    .report=rep_p2on.txt >/dev/null
+milk-fpsexec-iofits-saveFITS --no-procinfo -n svp2on exec wlp2on_layers "!p2on.fits" >/dev/null
+
+# 3. Pupil amplitude stream A=sqrt(I) with wfsmode=2 (must recover exact z, no 2x error)
+milk-fpsexec-mlt-windlayers --no-procinfo -n wlamp exec \\
+    .wfs=wal_a .pha=wal_p0 .outname=wlamp .wfsmode=2 .autolag=ON .bg=0.0 \\
+    .frate={frate} .diam=7.5 .diampix=30 .phaunit=1e-6 .phasign=1 .vmax=35 .fresnel=OFF \\
+    .report=rep_amp.txt >/dev/null
+milk-fpsexec-iofits-saveFITS --no-procinfo -n svamp exec wlamp_layers "!amp.fits" >/dev/null
+"""
+    res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
+
+    def _klag_from(path: Path) -> float:
+        txt = path.read_text(encoding="utf-8")
+        m = re.search(r"klag ([+-]?\d+\.\d+) fr", txt)
+        assert m, f"Missing klag in {path}:\n{txt}"
+        return float(m.group(1))
+
+    # 1. Lead (-3 frames): autolag=ON recovers klag ~ -3.0 and accurate z; OFF underestimates fast jet
+    kl_m3 = _klag_from(tmp_path / "rep_m3on.txt")
+    assert abs(kl_m3 - (-3.0)) < 0.25, f"Expected klag ~ -3.0, got {kl_m3}"
+    t_m3on = fits.getdata(tmp_path / "m3on.fits").astype(np.float64)
+    t_m3off = fits.getdata(tmp_path / "m3off.fits").astype(np.float64)
+    v_on = t_m3on[t_m3on[:, 15] >= 0.5]
+    v_off = t_m3off[t_m3off[:, 15] >= 0.5]
+    for (vx_t, vy_t), z_t in (((vax, vay), za), ((vbx, vby), zb)):
+        assert any(
+            np.hypot(r[0] - vx_t, r[1] - vy_t) < 0.6 and abs(r[10] / z_t - 1.0) < 0.08
+            for r in v_on
+        ), f"autolag ON (-3 fr) missed ({vx_t},{vy_t}) @ {z_t}:\n{v_on[:, [0, 1, 10]]}"
+    jet_off = [r[10] for r in v_off if np.hypot(r[0] - vax, r[1] - vay) < 0.8]
+    assert jet_off and jet_off[0] < 0.70 * za, f"Expected autolag OFF jet z << {za}, got {jet_off}"
+
+    # 2. Lag (+2 frames): autolag=ON recovers klag ~ +2.0 and accurate z
+    kl_p2 = _klag_from(tmp_path / "rep_p2on.txt")
+    assert abs(kl_p2 - 2.0) < 0.25, f"Expected klag ~ +2.0, got {kl_p2}"
+    t_p2on = fits.getdata(tmp_path / "p2on.fits").astype(np.float64)
+    v_p2 = t_p2on[t_p2on[:, 15] >= 0.5]
+    for (vx_t, vy_t), z_t in (((vax, vay), za), ((vbx, vby), zb)):
+        assert any(
+            np.hypot(r[0] - vx_t, r[1] - vy_t) < 0.6 and abs(r[10] / z_t - 1.0) < 0.08
+            for r in v_p2
+        ), f"autolag ON (+2 fr) missed ({vx_t},{vy_t}) @ {z_t}:\n{v_p2[:, [0, 1, 10]]}"
+
+    # 3. wfsmode=2 on pupil amplitude A = sqrt(I): exact z (within 6%, NOT 0.5x) and klag ~ 0
+    kl_amp = _klag_from(tmp_path / "rep_amp.txt")
+    assert abs(kl_amp) < 0.15, f"Expected klag ~ 0 on unshifted amp cube, got {kl_amp}"
+    t_amp = fits.getdata(tmp_path / "amp.fits").astype(np.float64)
+    v_amp = t_amp[t_amp[:, 15] >= 0.5]
+    for (vx_t, vy_t), z_t in (((vax, vay), za), ((vbx, vby), zb)):
+        assert any(
+            np.hypot(r[0] - vx_t, r[1] - vy_t) < 0.6 and abs(r[10] / z_t - 1.0) < 0.06
+            for r in v_amp
+        ), f"wfsmode=2 missed ({vx_t},{vy_t}) @ {z_t}:\n{v_amp[:, [0, 1, 10]]}"
+
+
+
 

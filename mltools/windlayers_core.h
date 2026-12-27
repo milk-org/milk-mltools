@@ -82,6 +82,7 @@ typedef struct
     double tavg;      /**< Forgetting time of the spectra [s] (0: cumulative) */
     int    kmode;     /**< K channel: 0 = divergence of pyramid slopes, 1 = laplacian of OPD */
     double klag;      /**< Delay of the K channel relative to I [frames of dt] */
+    int    autolag;   /**< 1: auto-estimate sub-frame klag when kmode=1 and klag==0 */
     int    ksign;     /**< Sign of K relative to the atmosphere: +1, -1, 0 = find it */
     double og;        /**< Extra optical gain of the slopes (kmode 0), 1 = model */
     double phapitch;    /**< Pitch of the OPD map before resampling [m] (kmode 1) */
@@ -186,6 +187,7 @@ typedef struct
     float     *vsup_k, *vsup_i, *vsup_x;
     double     med_k, sig_k, med_i, sig_i, med_x, sig_x;
     int        ksign_used;
+    double     klag_used; /**< Effective K-channel lag used in wl_analyze [frames of dt] */
     int        nlayers;
     wl_layer_t layers[WL_MAXLAYERS];
     double     pow_k, pow_i; /**< Band power of K and of I */
@@ -2297,6 +2299,245 @@ static void wl_lag_one(const wl_core_t *c, const float *pr, const float *pi, dou
 }
 
 /**
+ * wl_estimate_klag() - Estimate sub-frame K-vs-I phase lag from high-altitude scintillation
+ *
+ * When K lags I by delta binned frames (delta > 0 for non-predictive integrators; delta < 0
+ * when K leads I under predictive control), the cross-spectrum decomposed at lagoff=0 carries
+ * a linear-in-(f.v) phase factor exp(-2 pi i (f.v) delta dt). De-rotating each mode by
+ * exp(+2 pi i (f.v) delta dt) maximizes the real scintillation-curvature correlation across
+ * all wind directions (vx, vy), independent of half-plane mfx >= 0 sign conventions.
+ *
+ * Guardrails: only moving layers (speed >= 1.5 m/s) with positive, coherent low-rotation
+ * scintillation (z_lo > 800 m, coh_lo >= 0.15) vote, preventing ground-layer Hilbert-tail
+ * leakage or phase-only noise from drifting the lag.
+ */
+static double wl_estimate_klag(const wl_core_t *c, int nk, const double *vx, const double *vy,
+                               int ksign, const double *ar, const double *br, const double *xr,
+                               const double *xi, const double *ca, const double *cx)
+{
+    const wl_cfg_t *g        = &c->cfg;
+    const int       nm       = c->nm;
+    double          klag_max = fmin(fmax(0.012 / g->dt, 4.0), 0.25 * (double) c->lmax);
+    if (!(klag_max > 0.1) || nk <= 0 || nm <= 0)
+    {
+        return 0.0;
+    }
+
+    int    elig[WL_MAXLAYERS];
+    double lwgt[WL_MAXLAYERS];
+    double wmax_l[WL_MAXLAYERS];
+    int    nelig = 0;
+    for (int l = 0; l < nk; l++)
+    {
+        elig[l]   = 0;
+        lwgt[l]   = 0.0;
+        wmax_l[l] = 0.0;
+        if (hypot(vx[l], vy[l]) < 1.5)
+        {
+            continue;
+        }
+        const double *al  = ar + (size_t) l * nm;
+        const double *bl  = br + (size_t) l * nm;
+        const double *xl  = xr + (size_t) l * nm;
+        const double *cal = ca + (size_t) l * nm;
+        const double *cxl = cx + (size_t) l * nm;
+        double        wm  = 0.0;
+        for (int m = 0; m < nm; m++)
+        {
+            double w = sqrt(cal[m] * cxl[m]);
+            if (w > wm)
+            {
+                wm = w;
+            }
+        }
+        if (!(wm > 0.0))
+        {
+            continue;
+        }
+        wmax_l[l]     = wm;
+        double num_lo = 0.0, den_lo = 0.0, sa_lo = 0.0, sb_lo = 0.0, sx_lo = 0.0;
+        double sa_all = 0.0, sb_all = 0.0;
+        int    n_lo   = 0;
+        for (int m = 0; m < nm; m++)
+        {
+            double fr = hypot(c->mfx[m], c->mfy[m]);
+            double gn = -ksign * c->gain[m];
+            if (fr < g->fmin || fr > g->fmaxk || gn == 0.0)
+            {
+                continue;
+            }
+            double w = c->mw[m] * sqrt(cal[m] * cxl[m]) / wm;
+            if (al[m] > 0.0)
+            {
+                sa_all += w * gn * gn * al[m];
+            }
+            if (bl[m] > 0.0)
+            {
+                sb_all += w * bl[m];
+            }
+            double fv_dt = 2.0 * WL_PI * (c->mfx[m] * vx[l] + c->mfy[m] * vy[l]) * g->dt;
+            if (fabs(fv_dt) * klag_max < 1.0)
+            {
+                num_lo += w * gn * xl[m];
+                den_lo += w * gn * gn * al[m];
+                sa_lo  += w * al[m];
+                sb_lo  += w * bl[m];
+                sx_lo  += w * xl[m];
+                n_lo++;
+            }
+        }
+        if (n_lo < 6 || !(den_lo > 0.0) || !(sa_lo > 0.0) || !(sb_lo > 0.0) ||
+            !(sa_all > 0.0) || !(sb_all > 0.0))
+        {
+            continue;
+        }
+        double z_lo   = num_lo / den_lo;
+        double coh_lo = (-ksign * sx_lo) / sqrt(sa_lo * sb_lo);
+        if (z_lo > 800.0 && coh_lo >= 0.15)
+        {
+            elig[l]      = 1;
+            double snr_w = sqrt(fmin(fmax(c->layers[l].snr, 1.0), 200.0));
+            lwgt[l]      = (coh_lo * snr_w) / sqrt(sa_all * sb_all);
+            nelig++;
+        }
+    }
+    if (nelig == 0)
+    {
+        return 0.0;
+    }
+
+    size_t  cap  = (size_t) nelig * (size_t) nm;
+    double *t_fv = (double *) malloc(sizeof(double) * cap * 3);
+    if (t_fv == NULL)
+    {
+        return 0.0;
+    }
+    double *t_re = t_fv + cap;
+    double *t_im = t_re + cap;
+    size_t  ntrm = 0;
+    for (int l = 0; l < nk; l++)
+    {
+        if (!elig[l])
+        {
+            continue;
+        }
+        const double *xl  = xr + (size_t) l * nm;
+        const double *yl  = xi + (size_t) l * nm;
+        const double *cal = ca + (size_t) l * nm;
+        const double *cxl = cx + (size_t) l * nm;
+        const double  wm  = wmax_l[l];
+        const double  wl  = lwgt[l];
+        for (int m = 0; m < nm; m++)
+        {
+            double fr = hypot(c->mfx[m], c->mfy[m]);
+            double gn = -ksign * c->gain[m];
+            if (fr < g->fmin || fr > g->fmaxk || gn == 0.0)
+            {
+                continue;
+            }
+            double w   = wl * c->mw[m] * sqrt(cal[m] * cxl[m]) / wm * gn;
+            t_fv[ntrm] = 2.0 * WL_PI * (c->mfx[m] * vx[l] + c->mfy[m] * vy[l]) * g->dt;
+            t_re[ntrm] = w * xl[m];
+            t_im[ntrm] = w * yl[m];
+            ntrm++;
+        }
+    }
+    if (ntrm == 0)
+    {
+        free(t_fv);
+        return 0.0;
+    }
+
+    const int ngrid = 97;
+    double    step  = (2.0 * klag_max) / (double) (ngrid - 1);
+    double    j0    = 0.0;
+    for (size_t k = 0; k < ntrm; k++)
+    {
+        j0 += t_re[k];
+    }
+    double best_d = 0.0;
+    double best_j = j0;
+    for (int ig = 0; ig < ngrid; ig++)
+    {
+        double d = -klag_max + (double) ig * step;
+        double s = 0.0;
+        for (size_t k = 0; k < ntrm; k++)
+        {
+            double ph = t_fv[k] * d;
+            s += t_re[k] * cos(ph) - t_im[k] * sin(ph);
+        }
+        if (s > best_j)
+        {
+            best_j = s;
+            best_d = d;
+        }
+    }
+
+    double       lo = fmax(-klag_max, best_d - step);
+    double       hi = fmin(klag_max, best_d + step);
+    const double gr = 0.6180339887498948482;
+    double       x1 = hi - gr * (hi - lo);
+    double       x2 = lo + gr * (hi - lo);
+    double       f1 = 0.0, f2 = 0.0;
+    for (size_t k = 0; k < ntrm; k++)
+    {
+        double p1 = t_fv[k] * x1;
+        double p2 = t_fv[k] * x2;
+        f1 += t_re[k] * cos(p1) - t_im[k] * sin(p1);
+        f2 += t_re[k] * cos(p2) - t_im[k] * sin(p2);
+    }
+    for (int it = 0; it < 20; it++)
+    {
+        if (f1 < f2)
+        {
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + gr * (hi - lo);
+            f2 = 0.0;
+            for (size_t k = 0; k < ntrm; k++)
+            {
+                double p2 = t_fv[k] * x2;
+                f2 += t_re[k] * cos(p2) - t_im[k] * sin(p2);
+            }
+        }
+        else
+        {
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - gr * (hi - lo);
+            f1 = 0.0;
+            for (size_t k = 0; k < ntrm; k++)
+            {
+                double p1 = t_fv[k] * x1;
+                f1 += t_re[k] * cos(p1) - t_im[k] * sin(p1);
+            }
+        }
+    }
+    double d_ref = 0.5 * (lo + hi);
+    double j_ref = 0.0;
+    for (size_t k = 0; k < ntrm; k++)
+    {
+        double ph = t_fv[k] * d_ref;
+        j_ref += t_re[k] * cos(ph) - t_im[k] * sin(ph);
+    }
+    if (j_ref > best_j)
+    {
+        best_j = j_ref;
+        best_d = d_ref;
+    }
+    free(t_fv);
+
+    double thr = (j0 > 0.0) ? (j0 * (1.0 + 1e-4)) : 1e-6;
+    if (!(best_j > thr) || fabs(best_d) < 1e-3)
+    {
+        return 0.0;
+    }
+    return best_d;
+}
+
+/**
  * wl_analyze() - Velocity maps, layer detection, layer split and distances
  *
  * Return: number of layers found (>= 0), or -1 when nothing has been accumulated yet.
@@ -2412,8 +2653,9 @@ static int wl_analyze(wl_core_t *c)
             tot_i += c->mw[m] * n_i[m];
         }
     }
-    c->pow_k = 2.0 * tot_k;
-    c->pow_i = 2.0 * tot_i;
+    c->pow_k     = 2.0 * tot_k;
+    c->pow_i     = 2.0 * tot_i;
+    c->klag_used = g->klag;
     if (nk == 0)
     {
         free(nk_);
@@ -2438,9 +2680,22 @@ static int wl_analyze(wl_core_t *c)
         free(nk_);
         return nk;
     }
+    double klag = g->klag;
     wl_decompose(c, c->skk_r, c->skk_i, c->tap_kk, nk, vx, vy, 0.0, ar, ai, ca);
     wl_decompose(c, c->sii_r, c->sii_i, c->tap_ii, nk, vx, vy, 0.0, br, bi, cb);
-    wl_decompose(c, c->ski_r, c->ski_i, c->tap_ki, nk, vx, vy, g->klag, xr, xi, cx);
+    wl_decompose(c, c->ski_r, c->ski_i, c->tap_ki, nk, vx, vy, klag, xr, xi, cx);
+    if (g->kmode == 1 && g->autolag && fabs(klag) < 1e-9)
+    {
+        double kest = wl_estimate_klag(c, nk, vx, vy, ksign, ar, br, xr, xi, ca, cx);
+        if (fabs(kest) > 1e-3)
+        {
+            klag = kest;
+            wl_decompose(c, c->ski_r, c->ski_i, c->tap_ki, nk, vx, vy, klag, xr, xi, cx);
+            wl_velocity_map(c, c->ski_r, c->ski_i, n_x, c->tap_ki, g->fmaxk, 1, klag, c->vmap_x,
+                            c->vsup_x);
+        }
+    }
+    c->klag_used = klag;
 
     const int    nv   = c->nv;
     const double fbin = (g->fmaxk - g->fmin) / WL_NZBINS;
@@ -2578,7 +2833,7 @@ static int wl_analyze(wl_core_t *c)
                 wl_lag_one(c, c->sub_pkk[s], NULL, c->sub_nblk[s], c->t0_kk, tk_r, tk_i);
                 wl_lag_one(c, c->sub_pxr[s], c->sub_pxi[s], c->sub_nblk[s], c->t0_ki, tx_r, tx_i);
                 wl_decompose(c, tk_r, tk_i, c->tap_kk, nk, vx, vy, 0.0, ar, ai, ca);
-                wl_decompose(c, tx_r, tx_i, c->tap_ki, nk, vx, vy, g->klag, xr, xi, cx);
+                wl_decompose(c, tx_r, tx_i, c->tap_ki, nk, vx, vy, klag, xr, xi, cx);
                 for (int l = 0; l < nk; l++)
                 {
                     double wm = 0.0, sn = 0.0, sd = 0.0;
