@@ -788,11 +788,11 @@ static errno_t pfvalid_run(void)
             if (p_act_scale != 0)
             {
                 /* Convert wind m/s -> dimensionless actuator-crossing shift v*tau_lat/dm_dx,
-                 * and remove the legacy 1.5x heuristic from desc_3 = 1.5*ln(rms_mid). */
+                 * and scale desc_3 to 0.10*ln(rms_mid) matching mkEOFPF .regime_act_scale=ON. */
                 wd[0] *= act_fac;
                 wd[1] *= act_fac;
                 wd[2] *= act_fac;
-                wd[3] /= 1.5;
+                wd[3]  = (wd[3] / 1.5) * 0.10;
             }
         }
         else
