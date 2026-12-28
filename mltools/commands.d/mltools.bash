@@ -2336,3 +2336,93 @@ mlt.apply2wfs1dm() {
     echo "mlt.apply2wfs1dm: loop=${loop_num} g_med=${__gmed} -> WFSzpogain=${__zpo_g}, ${__mwfs} updated"
     return 0
 }
+
+# ---------------------------------------------------------------------------
+#  mlt.cmodes_start / mlt.cmodes_stop / mlt.cmodes_status
+#  Manage asynchronous decoupled inner CMODES solver (`milk-fpsexec-mlt-cmodes`)
+# ---------------------------------------------------------------------------
+
+mlt.cmodes_start() {
+    local loop_num="${1:-1}"
+    shift || true
+    local nbmode=128 nbnotch=16 notch_order=48 win_frames=4096 min_frames=1024
+    local fs_hz=1000.0 latency_fr=2.5 cl_hp_hz=25.0 vib_snr_db=6.0 oos_gain_min=0.03
+    local ar_reg=0.02 swap_thresh=0.08 min_swap_sec=4.0 use_whiten="ON" psol_pca="ON"
+    local inmoptga=""
+    while (( $# > 0 )); do
+        case "$1" in
+            --nbmode)       nbmode="$2"; shift 2 ;;
+            --nbnotch)      nbnotch="$2"; shift 2 ;;
+            --notch-order)  notch_order="$2"; shift 2 ;;
+            --win-frames)   win_frames="$2"; shift 2 ;;
+            --min-frames)   min_frames="$2"; shift 2 ;;
+            --fs-hz)        fs_hz="$2"; shift 2 ;;
+            --latency-fr)   latency_fr="$2"; shift 2 ;;
+            --cl-hp-hz)     cl_hp_hz="$2"; shift 2 ;;
+            --vib-snr-db)   vib_snr_db="$2"; shift 2 ;;
+            --oos-gain-min) oos_gain_min="$2"; shift 2 ;;
+            --ar-reg)       ar_reg="$2"; shift 2 ;;
+            --swap-thresh)  swap_thresh="$2"; shift 2 ;;
+            --min-swap-sec) min_swap_sec="$2"; shift 2 ;;
+            --whiten)       use_whiten="$2"; shift 2 ;;
+            --psol-pca)     psol_pca="$2"; shift 2 ;;
+            --inmoptga)     inmoptga="$2"; shift 2 ;;
+            *) echo "mlt.cmodes_start: unknown option '$1'" >&2; return 2 ;;
+        esac
+    done
+    local fps="cmodes-${loop_num}"
+    local pfx="aol${loop_num}_"
+    milk-fps-rm -f -q --ignore-missing "${fps}" >/dev/null 2>&1 || true
+    milk-fps-init -q "${fps}" milk-fpsexec-mlt-cmodes >/dev/null || return 1
+    milk-fps-set -q \
+        "${fps}.AOloopindex=${loop_num}" \
+        "${fps}.inol=${pfx}modevalOL_buff" \
+        "${fps}.inwfs=${pfx}modevalWFS_buff" \
+        "${fps}.inpfres=${pfx}modevalPFres_buff" \
+        "${fps}.inpfstat=${pfx}outPFstat" \
+        "${fps}.inrecvar=${pfx}wfsRecVar" \
+        "${fps}.inmoptga=${inmoptga}" \
+        "${fps}.nbmode=${nbmode}" \
+        "${fps}.nbnotch=${nbnotch}" \
+        "${fps}.notch_order=${notch_order}" \
+        "${fps}.win_frames=${win_frames}" \
+        "${fps}.min_frames=${min_frames}" \
+        "${fps}.fs_hz=${fs_hz}" \
+        "${fps}.latency_fr=${latency_fr}" \
+        "${fps}.cl_hp_hz=${cl_hp_hz}" \
+        "${fps}.vib_snr_db=${vib_snr_db}" \
+        "${fps}.oos_gain_min=${oos_gain_min}" \
+        "${fps}.ar_reg=${ar_reg}" \
+        "${fps}.swap_thresh=${swap_thresh}" \
+        "${fps}.min_swap_sec=${min_swap_sec}" \
+        "${fps}.use_whiten=${use_whiten}" \
+        "${fps}.psol_pca=${psol_pca}" \
+        "${fps}.procinfo.loopcntMax=-1" \
+        "${fps}.procinfo.triggermode=3" \
+        "${fps}.procinfo.triggersname=${pfx}modevalOL_buff" \
+        "${fps}.procinfo.MeasureTiming=ON" || return 1
+    milk-fps-runstart -q "${fps}"
+}
+
+mlt.cmodes_stop() {
+    local loop_num="${1:-1}"
+    local fps="cmodes-${loop_num}"
+    milk-fps-runstop -q "${fps}" >/dev/null 2>&1 || true
+    milk-fps-rm -f -q --ignore-missing "${fps}" >/dev/null 2>&1 || true
+}
+
+mlt.cmodes_status() {
+    local loop_num="${1:-1}"
+    local fps="cmodes-${loop_num}"
+    if ! @exists "f.${fps}"; then
+        echo "${fps}: not running"
+        return 1
+    fi
+    local nu qs kc nn vdb vr dr ms
+    @get nu="f.${fps}.out.n_updates" qs="f.${fps}.out.q_swaps" \
+         kc="f.${fps}.out.k_cl" nn="f.${fps}.out.n_notch_active" \
+         vdb="f.${fps}.out.max_vib_db" vr="f.${fps}.out.notch_vr_pct" \
+         dr="f.${fps}.out.drift" ms="f.${fps}.out.solve_ms"
+    printf "%s: upd=%s swaps=%s k_cl=%s notch=%s (%.1fdB vr=%.1f%%) drift=%.3f %.1fms\n" \
+        "${fps}" "${nu}" "${qs}" "${kc}" "${nn}" "${vdb}" "${vr}" "${dr}" "${ms}"
+}
